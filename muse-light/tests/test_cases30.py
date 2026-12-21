@@ -1,7 +1,10 @@
 import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import app
+from app import config, llm, planner, recall
+from app import brief as brief_mod
+from app.models import ClarificationNeeded
+from app.sample_data import SAMPLE
 # 期望行为: generate / clarify / reject
 CASES = [
  ("成都4天2人预算6000慢节奏，喜欢美食和老街","generate"),("三亚5天一家三口预算12000，孩子6岁，想玩海","generate"),
@@ -23,28 +26,28 @@ class TestCases30(unittest.TestCase):
         for i,(text,exp) in enumerate(CASES,1):
             with self.subTest(case=i):
                 try:
-                    b=app.normalize_brief({"text":text})
-                except app.ClarificationNeeded:
+                    b=brief_mod.normalize_brief({"text":text})
+                except ClarificationNeeded:
                     self.assertEqual(exp,"clarify"); continue
                 except ValueError:
                     self.assertEqual(exp,"reject"); continue
                 self.assertEqual(exp,"generate")
-                pois,_=app.recall(b,lambda *a,**k:None)
-                days,budget=app.build_skeleton(b,pois)
+                pois,_=recall.recall(b,lambda *a,**k:None)
+                days,budget=planner.build_skeleton(b,pois)
                 names=[p["name"] for d in days for p in d]
                 self.assertTrue(names); self.assertEqual(len(names),len(set(names)))
                 self.assertGreater(budget["total"],0)
                 if b["budget"]: self.assertEqual(budget["limit"],b["budget"])
     def test_budget_tier_and_assumptions(self):
-        b=app.normalize_brief({"text":"周末去杭州散散心"})
+        b=brief_mod.normalize_brief({"text":"周末去杭州散散心"})
         self.assertEqual(b["days"],2); self.assertTrue(b["assumptions"])
     def test_conflict_warning(self):
-        with self.assertRaises(app.ClarificationNeeded) as cm:
-            app.normalize_brief({"text":"带老人又想特种兵打卡"})
+        with self.assertRaises(ClarificationNeeded) as cm:
+            brief_mod.normalize_brief({"text":"带老人又想特种兵打卡"})
         self.assertTrue(any("冲突" in q for q in cm.exception.questions))
     def test_coastal_priority(self):
-        b=app.normalize_brief({"text":"三亚5天一家三口预算12000，孩子6岁，想玩海"})
-        days,_=app.build_skeleton(b,app.SAMPLE["三亚"])
+        b=brief_mod.normalize_brief({"text":"三亚5天一家三口预算12000，孩子6岁，想玩海"})
+        days,_=planner.build_skeleton(b,SAMPLE["三亚"])
         tags=[t for d in days for p in d for t in p["tags"]]
         self.assertIn("海滨",tags)
 if __name__=="__main__": unittest.main()
