@@ -3,20 +3,38 @@ import json, math, re
 from shared import config
 from .llm_client import deepseek
 from .models import *
+from .region_data import NODE_NAMES, NODE_REGION, REGION_ALIASES, ROUTES
 from .sample_data import CITIES, KNOWN_CITIES, SAMPLE
 
 def parse_text(text):
     """规则解析：只填用户明确说过/可直接推断的字段，缺失留 None 交策略层。"""
     b = {"destination":"", "days":None, "people":None, "budget":None, "pace":None,
          "interests":[], "avoid":[], "popularity_pref":"any", "from_city":"",
-         "budget_tier":None, "travelers":{}, "constraints":{}, "signals":[]}
-    for c in sorted(KNOWN_CITIES, key=len, reverse=True):
-        if c in text:
-            b["destination"] = c; break
+         "budget_tier":None, "travelers":{}, "constraints":{}, "signals":[],
+         "trip_type":"city", "transport_mode":None, "season":None}
+    # 区域先于城市识别：「从成都出发去川西」目的地是川西，成都是出发地
+    for alias in sorted(REGION_ALIASES, key=len, reverse=True):
+        if alias in text:
+            b["destination"] = REGION_ALIASES[alias]; b["trip_type"] = "region"
+            if alias in ("北疆", "伊犁环线", "新疆伊犁"):
+                b["constraints"]["variant_hint"] = "北疆" if alias == "北疆" else "伊犁"
+            break
+    if not b["destination"] and "云南" in text and any(w in text for w in ["环线","玩一圈","全境"]):
+        b["destination"] = "云南环线"; b["trip_type"] = "region"
     if not b["destination"]:
-        for r in REGION_DESTINATIONS + UNSUPPORTED_DESTINATIONS:
+        for node, region in NODE_REGION.items():
+            if node in text:
+                b["destination"] = region; b["trip_type"] = "region"; break
+    if not b["destination"]:
+        for r in UNSUPPORTED_DESTINATIONS:
             if r in text:
                 b["destination"] = r; break
+    if not b["destination"]:
+        for c in sorted(KNOWN_CITIES, key=len, reverse=True):
+            if c in text:
+                b["destination"] = c; break
+    m = re.search(r"从([\u4e00-\u9fa5]{2,4}?)(?:出发|自驾|包车)", text)
+    if m: b["from_city"] = m.group(1)
     if not b["destination"]:
         m = re.search(r"(?:目的地[:：]?|想去|去|到|在)\s*([\u4e00-\u9fa5]{2,6}?)(?:玩|旅行|旅游|度假|\d+\s*天|，|,|。|$)", text)
         if m and m.group(1) not in ("冷门","热门","自然","风景","网红店","最好的"):
@@ -69,6 +87,41 @@ def parse_text(text):
     if "明天就出发" in text or "明天出发" in text: c["depart_soon"] = True
     if b["travelers"].get("elderly") and b["pace"] == "fast":
         b["signals"].append("pace_conflict")
+    # 区域游信号：出行方式/季节/必去避开节点/高原与车辆
+    if any(w in text for w in ["包车"]): b["transport_mode"] = "charter"
+    elif any(w in text for w in ["跟团", "报团"]): b["transport_mode"] = "group"
+    elif any(w in text for w in ["大巴", "公共交通", "坐车自由行"]): b["transport_mode"] = "public"
+    elif any(w in text for w in ["自驾", "租车", "轮换开"]): b["transport_mode"] = "self_drive"
+    m = re.search(r"(\d{1,2})月", text)
+    if m: b["season"] = f"{int(m.group(1))}月"
+    elif "冬天" in text or "冬季" in text: b["season"] = "冬季"
+    elif "雨季" in text: b["season"] = "雨季"
+    elif "夏天" in text or "夏季" in text: b["season"] = "夏季"
+    must, avoid_nodes = [], []
+    for node in NODE_NAMES:
+        if node not in text or node == b["destination"]:
+            continue
+        if any(w in text for w in [f"必去{node}", f"一定要去{node}", f"想去{node}", f"去{node}"]):
+            must.append(node)
+        elif any(w in text for w in [f"不要{node}", f"避开{node}", f"不去{node}"]):
+            avoid_nodes.append(node)
+    # 「必去稻城亚丁和色达」这类并列：必去之后出现的节点也算必去
+    if "必去" in text:
+        tail = text.split("必去", 1)[1]
+        for node in NODE_NAMES:
+            if node in tail and node not in must and node != b["destination"]:
+                must.append(node)
+    if "避开" in text:
+        tail = text.split("避开", 1)[1].split("，")[0]
+        for node in NODE_NAMES:
+            if node in tail and node not in avoid_nodes and node != b["destination"]:
+                avoid_nodes.append(node)
+    if must: c["must_nodes"] = must
+    if avoid_nodes: c["avoid_nodes"] = avoid_nodes
+    if any(w in text for w in ["怕高原", "高原反应", "高反"]): c["altitude_concern"] = True
+    if any(w in text for w in ["车还没租", "没租车", "车未租"]): c["vehicle_unbooked"] = True
+    if "独库" in text: c["duku"] = True
+    if "不要古镇" in text and "古镇" not in b["avoid"]: b["avoid"].append("古镇")
     return b
 
 def llm_parse_text(text):
@@ -90,7 +143,8 @@ def normalize_brief(raw):
     text = (raw.get("text") or "").strip()
     b = parse_text(text) if text else {"destination":"", "days":None, "people":None,
         "budget":None, "pace":None, "interests":[], "avoid":[], "popularity_pref":"any",
-        "from_city":"", "budget_tier":None, "travelers":{}, "constraints":{}, "signals":[]}
+        "from_city":"", "budget_tier":None, "travelers":{}, "constraints":{}, "signals":[],
+        "trip_type":"city", "transport_mode":None, "season":None}
     llm = llm_parse_text(text) if text else None
     if llm:  # LLM 只补规则没识别到的字段，不覆盖明确信号
         for k, v in llm.items():
@@ -100,21 +154,29 @@ def normalize_brief(raw):
     else:
         b["parse_source"] = "rule"
     for k in ["destination","days","people","budget","pace","interests","avoid",
-              "popularity_pref","from_city","budget_tier"]:
+              "popularity_pref","from_city","budget_tier","transport_mode","season"]:
         v = raw.get(k)
         if isinstance(v, str): v = v.strip()
         if v in (None, "", [], 0): continue
         b[k] = v
     b["destination"] = str(b.get("destination") or "").strip().removesuffix("市")
+    if b["destination"] in REGION_ALIASES or b["destination"] in ("云南",):
+        b["destination"] = REGION_ALIASES.get(b["destination"], "云南环线")
+        b["trip_type"] = "region"
+    elif b["destination"] in ROUTES:
+        b["trip_type"] = "region"
     b["assumptions"], b["warnings"], b["questions"] = [], [], []
     # --- 拦截层：非法/不支持/无目的地 ---
     if text and len(re.findall(r"[\u4e00-\u9fa5]", text)) < 2 and not b["destination"]:
         raise ValueError("无法理解需求，请重新描述（例如：成都4天2人预算6000）")
     if b["destination"] in UNSUPPORTED_DESTINATIONS:
         raise ValueError(f"暂不支持目的地「{b['destination']}」，目前支持中国城市旅行")
-    if b["destination"] in REGION_DESTINATIONS:
-        raise ValueError(f"「{b['destination']}」是区域线路游（多节点移动+驾驶分段），"
-                         "当前版本只做城市游，区域版规划中；可先选其中一个城市生成")
+    is_region = b.get("trip_type") == "region"
+    if is_region and b["days"] is not None and float(b["days"]) > 0 \
+            and float(b["days"]) < ROUTES[b["destination"]]["hard_min_days"]:
+        rec = ROUTES[b["destination"]]["recommend_days"]
+        raise ValueError(f"「{b['destination']}」是多节点线路游，{int(float(b['days']))}天明显不够，"
+                         f"建议至少{rec[0]}天（推荐{rec[0]}-{rec[1]}天），请增加天数或改选其中一个城市")
     if not b["destination"]:
         b["questions"] = ["想去哪个城市？"] + (["带老人与特种兵节奏冲突，请二选一：慢节奏保安全还是紧凑打卡？"]
             if "pace_conflict" in b["signals"] else [])
@@ -133,6 +195,10 @@ def normalize_brief(raw):
         b["warnings"].append("提示：短天数玩遍所有景点不现实，已按精选取舍生成")
     # --- 缺失策略：关键缺失追问，其余明示假设 ---
     missing_core = [k for k in ("days","people") if b[k] is None]
+    if is_region and b["days"] is None:
+        b["questions"].append(f"{b['destination']}计划玩几天？（区域线路按天数排节点，"
+                              f"推荐{ROUTES[b['destination']]['recommend_days'][0]}-"
+                              f"{ROUTES[b['destination']]['recommend_days'][1]}天）")
     if "days_uncertain" in b["signals"]:
         b["questions"].append("计划玩几天？（可回复3/4/5天，或说周末2天）")
     elif b["days"] is None and len(missing_core) >= 1 and not text:
@@ -152,7 +218,7 @@ def normalize_brief(raw):
         b["days"] = 3; b["assumptions"].append("天数未说，默认3天")
     if b["people"] is None:
         b["people"] = 2; b["assumptions"].append("人数未说，默认2人")
-    b["days"] = max(1, min(10, math.ceil(float(b["days"]))))
+    b["days"] = max(1, min(20 if is_region else 10, math.ceil(float(b["days"]))))
     b["people"] = max(1, min(20, int(b["people"])))
     if b["constraints"].get("budget_unlimited"):
         b["budget"] = 0; b["budget_tier"] = b["budget_tier"] or "高端"
@@ -168,12 +234,48 @@ def normalize_brief(raw):
     if not b["pace"]:
         b["pace"] = "slow" if (b["travelers"].get("elderly") or b["travelers"].get("honeymoon")
                                or b["constraints"].get("nap")) else "normal"
+    if is_region:
+        route = ROUTES[b["destination"]]
+        if not b.get("transport_mode"):
+            b["transport_mode"] = route["default_mode"]
+            b["assumptions"].append("出行方式未说，默认"
+                + {"self_drive":"自驾","charter":"包车","group":"跟团","public":"公共交通"}[b["transport_mode"]])
+        if b["transport_mode"] == "public":
+            b["warnings"].append("公共交通班次无法在此精确排定，骨架按驾车里程估算，"
+                                 "实际请另查班次；区域游更建议包车/自驾")
+        if b["transport_mode"] == "group":
+            b["warnings"].append("跟团行程灵活性低，骨架为参考线路，实际以旅行社行程为准")
+        if b["constraints"].get("vehicle_unbooked"):
+            b["warnings"].append("车辆未落实：先出骨架，出发前务必先租车/订包车")
+        if b["constraints"].get("duku"):
+            b["warnings"].append("独库公路开放时间每年不固定（通常6-10月），出发前查官方公告，"
+                                 "未开放时改走高速绕行")
+        season = b.get("season") or ""
+        month = int(season[:-1]) if season.endswith("月") and season[:-1].isdigit() else None
+        if season == "冬季" or month in (12, 1, 2):
+            b["warnings"].append("冬季出行：山区/北疆有冰雪路面，备防滑链、预留机动时间，"
+                                 "部分景点可能关闭")
+        if season == "雨季" or month in (7, 8):
+            if route["plateau"]:
+                b["warnings"].append("雨季高原山区有塌方落石风险，预留机动日，关注路况公告")
+        if route["plateau"] and (b["travelers"].get("elderly")
+                                 or b["travelers"].get("child_age") is not None
+                                 or b["constraints"].get("altitude_concern")):
+            b["warnings"].append("高原提醒：老人/孩子/怕高反者建议提前适应、备氧气与药品，"
+                                 "不适立即下撤就医；驾驶上限已收紧")
+            if b["pace"] == "fast":
+                b["pace"] = "normal"
+                b["warnings"].append("高原长线不建议特种兵节奏，已收紧为适中")
+        rec = route["recommend_days"]
+        if b["days"] < rec[0]:
+            b["warnings"].append(f"天数偏紧：{b['destination']}推荐{rec[0]}-{rec[1]}天，"
+                                 "已按精选取舍生成，驾驶与海拔告警请重点看")
     if b["constraints"].get("transport_unbooked"):
         b["warnings"].append("机票未订：先出骨架，订票后按到达/离开时段再细化首尾日")
     if b["destination"] in COASTAL_CITIES and "海滨" not in b["interests"]:
         b["interests"].append("海滨")
         b["assumptions"].append("海滨城市默认优先海滨景点")
-    if b["destination"] not in SAMPLE and not config.AMAP_KEY:
+    if not is_region and b["destination"] not in SAMPLE and not config.AMAP_KEY:
         raise ValueError(f"已识别目的地「{b['destination']}」，但当前为示例降级模式（未配置高德Key），"
                          f"仅支持{'/'.join(CITIES)}；配置AMAP_KEY后可规划任意城市")
     return b

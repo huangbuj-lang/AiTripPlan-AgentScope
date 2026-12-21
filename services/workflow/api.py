@@ -10,6 +10,7 @@ from shared.logging_setup import emit_log
 from .models import ClarificationNeeded
 from .planner import build_skeleton, compute_transport, validate
 from .recall import recall
+from .region import build_region, express_region, review_region
 
 app = FastAPI(title="智能旅行规划·轻量版")
 TASKS = {}
@@ -41,12 +42,21 @@ def run_task(task_id, brief):
         emit_log(rec)
     try:
         t["status"] = "recalling"; log("brief", brief=brief)
-        pois, src = recall(brief, log); t["data_source"] = src
-        days, budget = build_skeleton(brief, pois)
-        transport = compute_transport(days, brief)  # 有Key调高德驾车（并发+缓存），否则估算
-        issues = validate(brief, days, budget, transport)
-        t["skeleton"] = {"days": [[p["name"] for p in d] for d in days], "budget": budget,
-                         "transport": transport}
+        if brief.get("trip_type") == "region":
+            days, budget, transport, issues, route_info = build_region(brief)
+            t["data_source"] = "amap" if transport["source"] == "amap" else "region-seed"
+            t["skeleton"] = {"days": days, "budget": budget, "transport": transport,
+                             "trip_type": "region", "route": route_info}
+            log("recall", source=t["data_source"], route=route_info["route_name"],
+                total_km=route_info["total_km"])
+        else:
+            pois, src = recall(brief, log); t["data_source"] = src
+            days, budget = build_skeleton(brief, pois)
+            transport = compute_transport(days, brief)  # 有Key调高德驾车（并发+缓存），否则估算
+            issues = validate(brief, days, budget, transport)
+            route_info = None
+            t["skeleton"] = {"days": [[p["name"] for p in d] for d in days], "budget": budget,
+                             "transport": transport, "trip_type": "city"}
         t["skeleton_seconds"] = round(time.time() - t0, 3)
         t["status"] = "skeleton_ready"
         log("skeleton", seconds=t["skeleton_seconds"], issues=issues,
@@ -54,9 +64,14 @@ def run_task(task_id, brief):
         if issues and "空壳" in issues[0]:
             t["status"] = "failed"; t["error"] = "校验FAIL：空壳行程不交付"; log("failed"); return
         t["status"] = "expressing"
-        plan, esrc = express(brief, days, budget, transport)
-        t["plan"] = plan; t["express_source"] = esrc; log("express", source=esrc)
-        t["review"] = review(brief, days, budget, issues, plan)
+        if brief.get("trip_type") == "region":
+            plan, esrc = express_region(brief, days, budget, transport, route_info)
+            t["plan"] = plan; t["express_source"] = esrc; log("express", source=esrc)
+            t["review"] = review_region(brief, days, budget, issues, plan)
+        else:
+            plan, esrc = express(brief, days, budget, transport)
+            t["plan"] = plan; t["express_source"] = esrc; log("express", source=esrc)
+            t["review"] = review(brief, days, budget, issues, plan)
         log("review", source=(t["review"] or {}).get("source"))
         t["status"] = "done"; t["total_seconds"] = round(time.time() - t0, 3)
         log("done", total_seconds=t["total_seconds"], skeleton_seconds=t.get("skeleton_seconds"))

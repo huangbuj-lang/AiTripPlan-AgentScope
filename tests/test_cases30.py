@@ -17,7 +17,7 @@ CASES = [
  ("亲子游北京，孩子3岁，要午睡","generate"),("三亚2天想玩遍所有景点预算1000","generate"),
  ("成都7天预算3000含住宿","generate"),("一天逛完北京所有著名景点","generate"),
  ("带老人又想特种兵打卡","clarify"),("下雨天成都3天，室内为主","generate"),
- ("凌晨到成都，晚上飞机走，4天","generate"),("自驾川西5天","reject"),
+ ("凌晨到成都，晚上飞机走，4天","generate"),("自驾川西5天","generate"),
  ("出差顺便玩西安1天半","generate"),("不想去网红店，本地人去哪我去哪","clarify"),
  ("预算无上限，住最好的吃最好的","clarify"),("帮我规划旅行","clarify"),
  ("去火星旅行5天","reject"),("成都-3天预算-100","reject"),("asdfghjkl","reject"),
@@ -33,6 +33,11 @@ class TestCases30(unittest.TestCase):
                 except ValueError:
                     self.assertEqual(exp,"reject"); continue
                 self.assertEqual(exp,"generate")
+                if b.get("trip_type")=="region":
+                    from services.workflow.region import build_region
+                    days,budget,tr,issues,info=build_region(b)
+                    self.assertEqual(len(days),b["days"]); self.assertGreater(budget["total"],0)
+                    continue
                 pois,_=recall.recall(b,lambda *a,**k:None)
                 days,budget=planner.build_skeleton(b,pois)
                 names=[p["name"] for d in days for p in d]

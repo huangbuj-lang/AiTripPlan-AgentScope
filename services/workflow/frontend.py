@@ -8,7 +8,7 @@ button{background:#1677ff;color:#fff;border:0;border-radius:8px;cursor:pointer}
 .row{display:flex;gap:8px}.row>*{flex:1}pre{white-space:pre-wrap;background:#f6f6f6;padding:12px;border-radius:8px}
 #prog{color:#555;font-size:14px}</style></head><body>
 <h2>智能旅行规划 · 轻量版</h2>
-<textarea id="text" rows="2" placeholder="一句话需求，如：成都4天2人预算6000，想去冷门自然风景好的地方，不要商业街"></textarea>
+<textarea id="text" rows="2" placeholder="一句话需求，如：成都4天2人预算6000冷门自然不要商业街；或自驾川西5天2人预算6000"></textarea>
 <div class="row"><input id="destination" placeholder="目的地(可选)"><input id="days" type="number" placeholder="天数">
 <input id="people" type="number" placeholder="人数"><input id="budget" type="number" placeholder="预算"></div>
 <div class="row"><select id="pace"><option value="">节奏</option><option value="slow">慢</option>
@@ -28,6 +28,7 @@ async function go(){
  const r=await fetch('/api/plan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const d=await r.json();
  if(!r.ok){document.getElementById('out').textContent='❌ '+d.error;return}
+ if(d.status==='needs_clarification'){document.getElementById('out').textContent='需要补充：\n'+d.questions.join('\n')+(d.assumptions&&d.assumptions.length?'\n假设：'+d.assumptions.join('；'):'');return}
  const es=new EventSource('/api/plan/'+d.task_id+'/stream');
  es.onmessage=e=>{const ev=JSON.parse(e.data);
   document.getElementById('prog').textContent='阶段 '+ev.stage+' · '+ev.ts+'s';
