@@ -1,10 +1,11 @@
 import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from app import config, llm, planner, recall
-from app import brief as brief_mod
-from app.models import ClarificationNeeded
-from app.sample_data import SAMPLE
+from shared import config
+from services.workflow import llm, planner, recall
+from services.workflow import brief as brief_mod
+from services.workflow.models import ClarificationNeeded
+from services.workflow.sample_data import SAMPLE
 
 class TestLight(unittest.TestCase):
     def test_parse_cold_avoid(self):

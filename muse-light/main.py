@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""根入口（Vercel/本地）：python3 main.py"""
+"""根入口（Vercel/本地）：python3 main.py；业务在 services/workflow/。"""
 import os
-from app.api import app
+from services.workflow.api import app
 
 __all__ = ["app"]
 

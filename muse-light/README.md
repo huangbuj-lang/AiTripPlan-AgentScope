@@ -7,25 +7,28 @@
 公网部署：已备 vercel.json+requirements.txt，部署到 Vercel 需用户账号授权后执行
 （vercel deploy），并在平台设置两个环境变量；或任意云服务器 `PORT=80 python3 main.py`。
 
-## 代码结构
+## 代码结构（按服务模块区分，未来新服务加在 services/ 下）
 ```
 light/
-├── main.py              根入口（本地/Vercel）
-├── app/
-│   ├── main.py          包入口
-│   ├── api.py           接口层：路由/任务编排/SSE
-│   ├── brief.py         理解层：LLM+规则解析、追问策略
-│   ├── recall.py        高德召回+缓存+示例降级
-│   ├── planner.py       确定性引擎：打分/排日/预算/交通/校验
-│   ├── llm.py           表达+评审
-│   ├── llm_client.py    DeepSeek 客户端
-│   ├── models.py        共享常量/词表/异常
-│   ├── config.py        配置/密钥/目录
-│   ├── logging_setup.py 结构化日志
-│   ├── sample_data.py   示例 POI 数据
-│   └── frontend.py      单页前端
-├── tests/               自动化测试（含30条回归集）
+├── main.py                    根入口（本地/Vercel）
+├── services/                  后端服务层
+│   └── workflow/              工作流服务（当前唯一服务）
+│       ├── main.py            服务入口
+│       ├── api.py             接口层：路由/任务编排/SSE
+│       ├── brief.py           理解层：LLM+规则解析、追问策略
+│       ├── recall.py          高德召回+缓存+示例降级
+│       ├── planner.py         确定性引擎：打分/排日/预算/交通/校验
+│       ├── llm.py             表达+评审
+│       ├── llm_client.py      DeepSeek 客户端
+│       ├── models.py          工作流常量/词表/异常
+│       ├── sample_data.py     示例 POI 数据
+│       └── frontend.py        单页前端
+├── shared/                    跨服务共享层
+│   ├── config.py              配置/密钥/目录
+│   └── logging_setup.py       结构化日志
+├── tests/                     自动化测试（含30条回归集）
 ├── 接口文档.md / 测试集.md / 测试报告.md
 └── vercel.json / requirements.txt
 ```
-依赖单向：api → brief/recall/planner/llm/frontend → models/config/sample_data。
+依赖单向：api → brief/recall/planner/llm/frontend → models/sample_data → shared。
+新服务在 services/ 下新建目录，复用 shared，不与 workflow 互相导入。
