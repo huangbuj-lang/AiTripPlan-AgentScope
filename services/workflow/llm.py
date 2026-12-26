@@ -4,7 +4,7 @@ from shared import config
 from .llm_client import deepseek
 from .planner import compute_transport
 from .textcheck import missing_days
-from .models import has_fatal
+from . import issues as issues_mod
 
 def express(brief, days, budget, transport=None):
     if transport is None:
@@ -75,8 +75,9 @@ def review(brief, days, budget, issues, plan_text):
     hit = sum(1 for d in days for p in d if set(p["tags"]) & set(brief["interests"]))
     avoid_hit = sum(1 for d in days for p in d if set(p["tags"]) & set(brief["avoid"]))
     cold = [p["popularity"] for d in days for p in d]
-    return {"source": "rule", "issues": issues, "interest_hit": f"{hit}/{len(names)}",
-            "avoid_hit": avoid_hit,
+    return {"source": "rule", "issues": issues_mod.texts(issues),
+            "issue_codes": issues_mod.codes(issues),
+            "interest_hit": f"{hit}/{len(names)}", "avoid_hit": avoid_hit,
             "avg_popularity": round(sum(cold) / len(cold), 1) if cold else 0,
-            "verdict": "FAIL" if has_fatal(issues) else ("有问题" if issues else "通过")}
+            "verdict": "FAIL" if issues_mod.has_fatal(issues) else ("有问题" if issues else "通过")}
 

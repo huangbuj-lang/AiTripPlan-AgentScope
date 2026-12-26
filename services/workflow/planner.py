@@ -1,8 +1,10 @@
 """确定性规划引擎：打分、排日、预算、交通、校验（纯代码管约束）。"""
 import json, math, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from shared.ttl_cache import TTLCache
 from shared import config
 from .models import COASTAL_CITIES
+from . import issues
 from .budget import RATES, solve_budget   # 档位单价表与降档循环（城市/区域共用，见 budget.py）
 
 def effective_pace(brief):
@@ -63,7 +65,7 @@ TRANSPORT_WARN_KM = 15
 DETOUR_FACTOR = 1.3
 # 高德路线缓存：成功缓存 7 天；失败（限流/抖动）只负缓存 2 分钟并先重试 2 次。
 # 原先是"失败也永久缓存 None"→ 一次并发限流就让同一段永远走估算（实测 31% 路段）。
-_ROUTE_CACHE = {}       # key -> (过期时间戳, (km, minutes) 或 None)
+_ROUTE_CACHE = TTLCache(max_size=2000)   # key -> (km, minutes) / None(负缓存)
 ROUTE_OK_TTL = 7 * 86400
 ROUTE_FAIL_TTL = 120
 ROUTE_RETRY = 2
@@ -124,25 +126,21 @@ def _amap_route(a, b):
     return float(paths[0]["distance"]) / 1000, max(1, math.ceil(float(paths[0]["duration"]) / 60))
 
 def _cached_route(a, b):
-    """带 TTL 与重试的高德路线：成功缓存 7 天，失败后退避重试 2 次、再负缓存 2 分钟。
-    返回 (km, minutes) 或 None（None 表示本次取不到，调用方降级估算）。
+    """带 TTL 与重试的高德路线：成功缓存 7 天，失败退避重试 2 次后只负缓存 2 分钟。
+    返回 (km, minutes) 或 None（None=本次取不到，调用方降级估算）。
     """
     key = (round(a["lng"], 4), round(a["lat"], 4), round(b["lng"], 4), round(b["lat"], 4))
-    now = time.time()
-    hit = _ROUTE_CACHE.get(key)
-    if hit and hit[0] > now:            # 未过期（成功值或短负缓存）直接用
-        return hit[1]
+    found, hit = _ROUTE_CACHE.lookup(key)   # 负缓存存的是 None，必须用 found 区分"没缓存"
+    if found:
+        return hit
     for attempt in range(ROUTE_RETRY + 1):
         try:
             val = _amap_route(a, b)
-            _ROUTE_CACHE[key] = (now + ROUTE_OK_TTL, val)
+            _ROUTE_CACHE.set(key, val, ROUTE_OK_TTL)
             return val
         except Exception:
             time.sleep(0.2 * (attempt + 1))   # 退避，避开 QPS 限流再试
-    _ROUTE_CACHE[key] = (now + ROUTE_FAIL_TTL, None)   # 负缓存只活 2 分钟
-    if len(_ROUTE_CACHE) > 2000:        # 顺手清过期项，防缓存无限长
-        for k in [k for k, v in _ROUTE_CACHE.items() if v[0] <= now]:
-            _ROUTE_CACHE.pop(k, None)
+    _ROUTE_CACHE.set(key, None, ROUTE_FAIL_TTL)   # 负缓存只活 2 分钟
     return None
 
 
@@ -353,41 +351,44 @@ def build_skeleton(brief, pois):
     return days, budget
 
 def validate(brief, days, budget, transport=None):
-    issues = []
+    """城市游校验：返回结构化问题列表（见 issues.py：code/text/fatal）。"""
+    out = []
     names = [p["name"] for d in days for p in d]
     if not brief["destination"] or not names:
-        issues.append("空壳行程：目的地或景点为空")
+        out.append(issues.mk(issues.SHELL, "空壳行程：目的地或景点为空"))
     if len(names) != len(set(names)):
-        issues.append("景点重复")
+        out.append(issues.mk(issues.DUPLICATE, "景点重复"))
     max_pts, max_int, max_hrs = effective_pace(brief)
     if transport is None and names:  # 校验阶段只用估算，不额外调高德
         transport = compute_transport(days, brief, use_amap=False)
     for i, day in enumerate(days, 1):
         if not day:   # 空天：候选不足（build_skeleton 已在 warnings 里明示），校验要记一条
-            issues.append(f"第{i}天空缺：候选景点不足，建议减少天数")
+            out.append(issues.mk(issues.EMPTY_DAY, f"第{i}天空缺：候选景点不足，建议减少天数"))
         if sum(p["intensity"] for p in day) > max_int:
-            issues.append(f"第{i}天强度超限")
+            out.append(issues.mk(issues.INTENSITY, f"第{i}天强度超限"))
         for a, b in zip(day, day[1:]):
             if dist_km(a, b) > 22 and not _transport_exempt(a, b):
-                issues.append(f"第{i}天两点距离超22km")
+                out.append(issues.mk(issues.FAR_PAIR, f"第{i}天两点距离超22km"))
     if transport:
         for row in transport["days"]:
             if row["over_limit"]:
-                issues.append(f"第{row['day']}天游览+交通{row['total_minutes_with_visit']}分钟"
-                              f"超pace上限{row['pace_limit_minutes']}分钟")
+                out.append(issues.mk(issues.OVER_PACE,
+                                     f"第{row['day']}天游览+交通{row['total_minutes_with_visit']}分钟"
+                                     f"超pace上限{row['pace_limit_minutes']}分钟"))
             for leg in row["legs"]:
                 if leg["warning"]:
-                    issues.append(f"第{row['day']}天交通过长：{leg['from_name']}→{leg['to_name']} "
-                                  f"{leg['distance_km']}km/{leg['minutes']}分钟"
-                                  f"（阈值{TRANSPORT_WARN_KM}km/{TRANSPORT_WARN_MINUTES}分钟）")
+                    out.append(issues.mk(issues.LEG_LONG,
+                                         f"第{row['day']}天交通过长：{leg['from_name']}→{leg['to_name']} "
+                                         f"{leg['distance_km']}km/{leg['minutes']}分钟"
+                                         f"（阈值{TRANSPORT_WARN_KM}km/{TRANSPORT_WARN_MINUTES}分钟）"))
         for c in transport["cross_day"]:
             if c["warning"]:
                 n, m = c["night_return"], c["morning_departure"]
-                issues.append(f"跨天距离过大：第{c['after_day']}晚{c['from_name']}→住宿锚点 "
-                              f"{n['distance_km']}km/{n['minutes']}分钟，次晨住宿锚点→{c['to_name']} "
-                              f"{m['distance_km']}km/{m['minutes']}分钟"
-                              f"（两站直距{c['direct_straight_km']}km）")
+                out.append(issues.mk(issues.CROSS_FAR,
+                                     f"跨天距离过大：第{c['after_day']}晚{c['from_name']}→住宿锚点 "
+                                     f"{n['distance_km']}km/{n['minutes']}分钟，次晨住宿锚点→{c['to_name']} "
+                                     f"{m['distance_km']}km/{m['minutes']}分钟"
+                                     f"（两站直距{c['direct_straight_km']}km）"))
     if budget["over"]:
-        issues.append(f"超预算{budget['over']}元")
-    return issues
-
+        out.append(issues.mk(issues.BUDGET_OVER, f"超预算{budget['over']}元"))
+    return out

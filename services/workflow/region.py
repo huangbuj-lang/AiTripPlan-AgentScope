@@ -10,7 +10,7 @@ from .planner import _amap_route, dist_km, _cached_route
 from .budget import RATES, solve_budget   # 档位单价表与降档循环（城市/区域共用，见 budget.py）
 from .region_data import ROUTES
 from .textcheck import missing_days
-from .models import has_fatal
+from . import issues as issues_mod
 
 DRIVE_LIMIT_MIN = {  # 每日驾驶上限（分钟）：自驾最严，包车司机专业可放宽
     "self_drive": {"slow": 300, "normal": 420, "fast": 540},
@@ -159,14 +159,17 @@ def build_region(brief):
         days_names.append([label])
         over = leg["minutes"] > limit
         if over:
-            issues.append(f"第{i}天驾驶{leg['minutes']}分钟（{leg['km']}km）超上限{limit}分钟，"
-                          "建议加一天或拆段住宿")
+            issues.append(issues_mod.mk(issues_mod.DRIVE_OVER,
+                                        f"第{i}天驾驶{leg['minutes']}分钟（{leg['km']}km）超上限{limit}分钟，"
+                                        "建议加一天或拆段住宿"))
         gain = b["alt"] - prev_sleep_alt
         if route["plateau"] and gain > ALT_GAIN_WARN:
-            issues.append(f"第{i}晚睡高爬升{gain}米（{prev_sleep_alt}→{b['alt']}米），"
-                          "高原适应风险，建议中间加一晚过渡")
+            issues.append(issues_mod.mk(issues_mod.ALT_GAIN,
+                                        f"第{i}晚睡高爬升{gain}米（{prev_sleep_alt}→{b['alt']}米），"
+                                        "高原适应风险，建议中间加一晚过渡"))
         if route["plateau"] and b["alt"] > ALT_SLEEP_WARN:
-            issues.append(f"第{i}晚睡高{b['alt']}米（{b['name']}），注意高原反应，备氧气/药品")
+            issues.append(issues_mod.mk(issues_mod.ALT_SLEEP,
+                                        f"第{i}晚睡高{b['alt']}米（{b['name']}），注意高原反应，备氧气/药品"))
         prev_sleep_alt = b["alt"]
         nights.append({"day": i, "sleep_at": b["name"], "altitude": b["alt"]})
         day_rows.append({
@@ -183,7 +186,7 @@ def build_region(brief):
             "sleep_at": b["name"], "sleep_altitude": b["alt"],
             "highlight": b["highlight"]})
     if not days_names:
-        issues.append("空壳行程：区域节点为空")
+        issues.append(issues_mod.mk(issues_mod.EMPTY_REGION, "空壳行程：区域节点为空"))
     # ---- 预算：车辆口径按出行方式三选一 ----
     people, nd = brief["people"], brief["days"]
     # 门店按实际到达的节点收：跳过的节点（_fit_days 里路过不停留）不计门票
@@ -228,7 +231,7 @@ def build_region(brief):
     budget = dict(**detail, contingency=contingency, total=total, limit=brief["budget"],
                   tier=tier, downgraded=downgraded, over=over)
     if budget["over"]:
-        issues.append(f"超预算{budget['over']}元")
+        issues.append(issues_mod.mk(issues_mod.BUDGET_OVER, f"超预算{budget['over']}元"))
     sources = {l["source"] for l in legs if l["source"] != "stay"}
     transport = {
         "anchor": None, "lodging_anchor": None,
@@ -297,5 +300,6 @@ def review_region(brief, days_names, budget, issues, plan_text):
             return {"source": "deepseek", "text": txt}
         except Exception:
             pass
-    return {"source": "rule", "issues": issues,
-            "verdict": "FAIL" if has_fatal(issues) else ("有问题" if issues else "通过")}
+    return {"source": "rule", "issues": issues_mod.texts(issues),
+            "issue_codes": issues_mod.codes(issues),
+            "verdict": "FAIL" if issues_mod.has_fatal(issues) else ("有问题" if issues else "通过")}

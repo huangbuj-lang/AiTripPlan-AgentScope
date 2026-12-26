@@ -5,43 +5,7 @@ from .llm_client import deepseek
 from .models import *
 from .region_data import NODE_NAMES, NODE_REGION, REGION_ALIASES, ROUTES
 from .sample_data import CITIES, KNOWN_CITIES, SAMPLE
-
-# 已知目的地白名单：城市 + 区域线路 + 区域别名 + 节点名 + 不支持占位（用于校验 LLM/正则给出的目的地）
-_KNOWN_DESTINATIONS = (set(KNOWN_CITIES) | set(ROUTES) | set(REGION_ALIASES)
-                       | set(REGION_ALIASES.values()) | set(NODE_NAMES)
-                       | set(UNSUPPORTED_DESTINATIONS))
-
-
-def _to_number(v):
-    """数字归一化：int/float/纯数字字符串 → 数字；其余（"平民价"、"三天"、列表…）返回 None。"""
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return v
-    if isinstance(v, str) and re.fullmatch(r"-?\d+(\.\d+)?", v.strip()):
-        s = v.strip()
-        return float(s) if "." in s else int(s)
-    return None
-
-
-def _to_str_list(v):
-    """列表归一化：["美食", "", "自然"] / "美食,自然" → 去空去重的中文标签列表。"""
-    if isinstance(v, str):
-        v = re.split(r"[,，、/\s]+", v)
-    if not isinstance(v, list):
-        return []
-    out = []
-    for x in v:
-        s = str(x).strip()
-        if s and s not in out:
-            out.append(s)
-    return out
-
-
-def _clean_destination(v):
-    """目的地归一化：必须是已知城市/区域/节点，否则丢弃（LLM 编的或正则误切的都不收）。"""
-    d = str(v or "").strip().removesuffix("市")
-    return d if d in _KNOWN_DESTINATIONS else ""
+from .schema import FORM_FIELDS, clean_destination, empty_brief, normalize_fields
 
 def parse_text(text):
     """规则解析：只填用户明确说过/可直接推断的字段，缺失留 None 交策略层。"""
@@ -176,71 +140,53 @@ def llm_parse_text(text):
     except Exception:
         return None
 
-def normalize_brief(raw):
-    text = (raw.get("text") or "").strip()
-    b = parse_text(text) if text else {"destination":"", "days":None, "people":None,
-        "budget":None, "pace":None, "interests":[], "avoid":[], "popularity_pref":"any",
-        "from_city":"", "budget_tier":None, "travelers":{}, "constraints":{}, "signals":[],
-        "trip_type":"city", "transport_mode":None, "season":None}
+def _merge_sources(text, raw):
+    """三路来源合并：规则解析（底）→ LLM 补缺（不覆盖明确信号）→ 表单显式值（最高）。"""
+    b = parse_text(text) if text else empty_brief()
     llm = llm_parse_text(text) if text else None
-    if llm:  # LLM 只补规则没识别到的字段，不覆盖明确信号
+    if llm:
         for k, v in llm.items():
             if v not in (None, "", []) and b.get(k) in (None, "", [], "any"):
                 b[k] = v
         b["parse_source"] = "llm+rule"
     else:
         b["parse_source"] = "rule"
-    for k in ["destination","days","people","budget","pace","interests","avoid",
-              "popularity_pref","from_city","budget_tier","transport_mode","season"]:
+    for k in FORM_FIELDS:
         v = raw.get(k)
-        if isinstance(v, str): v = v.strip()
-        if v in (None, "", [], 0): continue
+        if isinstance(v, str):
+            v = v.strip()
+        if v in (None, "", [], 0):
+            continue
         b[k] = v
+    return b
+
+
+def _apply_destination(b, raw):
+    """目的地：表单显式给的信任用户（只去"市"）；推断出来的必须命中白名单；再认区域线路。"""
     raw_dest = str(raw.get("destination") or "").strip()
-    if raw_dest:   # 表单显式给了目的地（非空白）：信任用户（不套白名单），只做"市"后缀归一
-        b["destination"] = raw_dest.removesuffix("市")
-    else:          # 由规则/LLM 推断出来的目的地：必须在白名单里，否则丢弃去追问
-        b["destination"] = _clean_destination(b.get("destination"))
-    if b["destination"] in REGION_ALIASES or b["destination"] in ("云南",):
+    b["destination"] = (raw_dest.removesuffix("市") if raw_dest
+                        else clean_destination(b.get("destination")))
+    if b["destination"] in REGION_ALIASES or b["destination"] == "云南":
         b["destination"] = REGION_ALIASES.get(b["destination"], "云南环线")
         b["trip_type"] = "region"
     elif b["destination"] in ROUTES:
         b["trip_type"] = "region"
-    b["assumptions"], b["warnings"], b["questions"] = [], [], []
-    # --- 归一化：LLM / 表单送来的值先洗成 Brief 期望的类型，脏值丢弃（不猜），
-    #     否则后面的 int()/float()/set() 会直接崩（曾出现 budget="平民价" → 400） ---
-    b["days"] = _to_number(b.get("days"))
-    people = _to_number(b.get("people"))
-    b["people"] = int(people) if people is not None else None
-    budget_raw = b.get("budget")
-    budget_num = _to_number(budget_raw)
-    if budget_raw is not None and budget_num is None:
-        # 预算写成档位词（"平民价"/"宽裕"）：识别成档位，数值留空交给后面按档位估算
-        for tier, words in TIER_WORDS:
-            if any(w in str(budget_raw) for w in words):
-                b["budget_tier"] = b.get("budget_tier") or tier
-                break
-        b["assumptions"].append(f"预算写法非数字（{budget_raw}），按档位估算")
-    b["budget"] = int(budget_num) if budget_num is not None else None
-    b["interests"] = _to_str_list(b.get("interests"))
-    b["avoid"] = _to_str_list(b.get("avoid"))
-    b["pace"] = b.get("pace") if b.get("pace") in ("slow", "normal", "fast") else None
-    b["popularity_pref"] = (b.get("popularity_pref") if b.get("popularity_pref") in ("cold", "hot", "any")
-                            else "any")
-    b["budget_tier"] = b.get("budget_tier") if b.get("budget_tier") in BUDGET_TIERS else None
-    # --- 拦截层：非法/不支持/无目的地 ---
+
+
+def _intercept(b, text, is_region):
+    """硬拦截（抛 ValueError → 接口 400）：无法理解 / 不支持 / 参数非法 / 区域天数不够。"""
     if text and len(re.findall(r"[\u4e00-\u9fa5]", text)) < 2 and not b["destination"]:
         raise ValueError("无法理解需求，请重新描述（例如：成都4天2人预算6000）")
     if b["destination"] in UNSUPPORTED_DESTINATIONS:
         raise ValueError(f"暂不支持目的地「{b['destination']}」，目前支持中国城市旅行")
-    is_region = b.get("trip_type") == "region"
     if is_region and b["days"] is not None and float(b["days"]) > 0 \
             and float(b["days"]) < ROUTES[b["destination"]]["hard_min_days"]:
         rec = ROUTES[b["destination"]]["recommend_days"]
         raise ValueError(f"「{b['destination']}」是多节点线路游，{int(float(b['days']))}天明显不够，"
                          f"建议至少{rec[0]}天（推荐{rec[0]}-{rec[1]}天），请增加天数或改选其中一个城市")
-    if not b["destination"]:
-        b["questions"] = ["想去哪个城市？"] + (["带老人与特种兵节奏冲突，请二选一：慢节奏保安全还是紧凑打卡？"]
+    if not b["destination"]:      # 目的地缺 → 必须追问（不是报错）
+        b["questions"] = ["想去哪个城市？"] + (
+            ["带老人与特种兵节奏冲突，请二选一：慢节奏保安全还是紧凑打卡？"]
             if "pace_conflict" in b["signals"] else [])
         raise ClarificationNeeded(b, b["questions"])
     if b["days"] is not None and float(b["days"]) <= 0:
@@ -249,18 +195,24 @@ def normalize_brief(raw):
         raise ValueError("预算不能为负数，请重新填写")
     if b["people"] is not None and int(b["people"]) <= 0:
         raise ValueError("人数必须为正数，请重新填写")
-    # --- 冲突检测（架构层：生成前暴露，不静默取舍）---
+
+
+def _detect_conflicts(b):
+    """冲突检测（生成前暴露、不静默取舍）：带老人又特种兵、短天数又要玩遍。"""
     if b["travelers"].get("elderly") and b["pace"] == "fast":
         b["warnings"].append("冲突：带老人与特种兵节奏矛盾，已按慢节奏保安全，如需紧凑请明确确认")
         b["pace"] = "slow"
     if b["constraints"].get("see_all") and (b["days"] or 99) <= 2:
         b["warnings"].append("提示：短天数玩遍所有景点不现实，已按精选取舍生成")
-    # --- 缺失策略：关键缺失追问，其余明示假设 ---
-    missing_core = [k for k in ("days","people") if b[k] is None]
+
+
+def _ask_if_missing(b, is_region, text):
+    """缺失策略：天数/人数缺了就追问（抛 ClarificationNeeded → 200）。"""
+    missing_core = [k for k in ("days", "people") if b[k] is None]
     if is_region and b["days"] is None:
+        rec = ROUTES[b["destination"]]["recommend_days"]
         b["questions"].append(f"{b['destination']}计划玩几天？（区域线路按天数排节点，"
-                              f"推荐{ROUTES[b['destination']]['recommend_days'][0]}-"
-                              f"{ROUTES[b['destination']]['recommend_days'][1]}天）")
+                              f"推荐{rec[0]}-{rec[1]}天）")
     if "days_uncertain" in b["signals"]:
         b["questions"].append("计划玩几天？（可回复3/4/5天，或说周末2天）")
     elif b["days"] is None and len(missing_core) >= 1 and not text:
@@ -276,6 +228,10 @@ def normalize_brief(raw):
         if b["budget_tier"]:
             b["assumptions"].append(f"预算按{b['budget_tier']}档约{BUDGET_TIERS[b['budget_tier']]}元/人/天估算")
         raise ClarificationNeeded(b, b["questions"])
+
+
+def _apply_defaults(b, is_region):
+    """默认值（都写进 assumptions）：天数、人数、预算、节奏。"""
     if b["days"] is None:
         b["days"] = 3; b["assumptions"].append("天数未说，默认3天")
     if b["people"] is None:
@@ -296,6 +252,10 @@ def normalize_brief(raw):
     if not b["pace"]:
         b["pace"] = "slow" if (b["travelers"].get("elderly") or b["travelers"].get("honeymoon")
                                or b["constraints"].get("nap")) else "normal"
+
+
+def _add_warnings(b, is_region):
+    """业务告警：出行方式/季节/高原/机票/海滨默认（提醒类，不阻塞交付）。"""
     if is_region:
         route = ROUTES[b["destination"]]
         if not b.get("transport_mode"):
@@ -337,8 +297,27 @@ def normalize_brief(raw):
     if b["destination"] in COASTAL_CITIES and "海滨" not in b["interests"]:
         b["interests"].append("海滨")
         b["assumptions"].append("海滨城市默认优先海滨景点")
+
+
+def _finalize(b, is_region):
+    """收尾可行性校验：降级模式（无高德 Key）下只能规划示例城市。"""
     if not is_region and b["destination"] not in SAMPLE and not config.AMAP_KEY:
         raise ValueError(f"已识别目的地「{b['destination']}」，但当前为示例降级模式（未配置高德Key），"
                          f"仅支持{'/'.join(CITIES)}；配置AMAP_KEY后可规划任意城市")
-    return b
 
+
+def normalize_brief(raw):
+    """需求归一化总入口：按阶段编排（各阶段职责见上方函数）。"""
+    text = (raw.get("text") or "").strip()
+    b = _merge_sources(text, raw)            # 规则 → LLM 补缺 → 表单
+    _apply_destination(b, raw)               # 目的地归一 + 区域识别
+    b["assumptions"], b["warnings"], b["questions"] = [], [], []
+    b["assumptions"] += normalize_fields(b)  # 字段洗成合法类型（脏值丢弃/转档位）
+    is_region = b.get("trip_type") == "region"
+    _intercept(b, text, is_region)           # 硬拦截（400）/ 目的地缺 → 追问
+    _detect_conflicts(b)                     # 冲突 → 告警并收紧节奏
+    _ask_if_missing(b, is_region, text)      # 天数/人数缺 → 追问（200）
+    _apply_defaults(b, is_region)            # 默认值 / 预算 / 节奏
+    _add_warnings(b, is_region)              # 业务告警 + 海滨默认
+    _finalize(b, is_region)                  # 降级模式可行性
+    return b

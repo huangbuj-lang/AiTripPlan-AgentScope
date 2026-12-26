@@ -2,6 +2,7 @@ import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from services.workflow import brief as brief_mod
+from services.workflow import issues as issues_mod
 from services.workflow.models import ClarificationNeeded
 from services.workflow.region import build_region, express_region, review_region
 
@@ -56,7 +57,8 @@ class TestRegionCases(unittest.TestCase):
                 self.assertIn("transit_label", budget)          # 车辆口径分项
                 for row in tr["days"]:                          # 超驾驶上限必告警
                     if row["total_minutes"] > tr["drive_limit_minutes"]:
-                        self.assertTrue(any("驾驶" in x and "超上限" in x for x in issues))
+                        self.assertTrue(any("驾驶" in x and "超上限" in x
+                                            for x in issues_mod.texts(issues)))
                 plan, src = express_region(b, days, budget, tr, info)
                 self.assertIn("第1天", plan)
                 self.assertIn(review_region(b, days, budget, issues, plan)["verdict"],
@@ -65,7 +67,7 @@ class TestRegionCases(unittest.TestCase):
     def test_loop_closed_and_altitude_warn(self):
         b, days, budget, tr, issues, info = run("自驾川西5天2人预算6000")
         self.assertTrue(info["loop"])
-        self.assertTrue(any("睡高爬升" in x for x in issues))
+        self.assertTrue(any("睡高爬升" in x for x in issues_mod.texts(issues)))
         self.assertEqual(budget["transit_label"], "油费+过路费")
 
     def test_charter_and_group_budget_labels(self):
@@ -98,7 +100,7 @@ class TestRegionCases(unittest.TestCase):
     def test_over_budget_honest(self):
         _, _, budget, _, issues, _ = run("新疆10天2人预算3000")
         self.assertGreater(budget["over"], 0)
-        self.assertTrue(any("超预算" in x for x in issues))
+        self.assertTrue(any("超预算" in x for x in issues_mod.texts(issues)))
 
     def test_from_city_not_destination(self):
         b, *_ = run("从成都出发去川西5天2人")

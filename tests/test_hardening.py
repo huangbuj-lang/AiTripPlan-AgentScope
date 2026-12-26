@@ -1,5 +1,5 @@
-"""回归测试（第 2 批）：LLM 脏值归一化、目的地白名单、天数文本校验、高德缓存 TTL/重试、
-任务表清理、限流/token、召回缓存键带兴趣。"""
+"""回归测试（第 2 批）：字段归一化、目的地白名单、天数文本校验、高德缓存 TTL/重试、
+问题码、任务表与限流器、召回缓存键带兴趣。"""
 import sys
 import tempfile
 import time
@@ -8,8 +8,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from services.workflow import api, brief as brief_mod, planner, recall, textcheck
+from services.workflow import issues as issues_mod
 from services.workflow.models import ClarificationNeeded
+from services.workflow.store import RateLimiter, TaskStore
 from shared import config
+from shared.ttl_cache import TTLCache
 
 
 class FakeRequest:
@@ -66,39 +69,54 @@ class TestHardening(unittest.TestCase):
             self.assertEqual(calls["n"], planner.ROUTE_RETRY + 1)   # 重试 2 次后才放弃
             planner._cached_route(a, b)                            # 负缓存期内不再打接口
             self.assertEqual(calls["n"], planner.ROUTE_RETRY + 1)
-            planner._ROUTE_CACHE[(1.0, 2.0, 3.0, 4.0)] = (time.time() - 1, None)  # 拨到过期
+            planner._ROUTE_CACHE.set((1.0, 2.0, 3.0, 4.0), None, -1)  # 手动拨到过期
             planner._amap_route = lambda x, y: (5.0, 10)           # 恢复后应立刻拿到真值
             self.assertEqual(planner._cached_route(a, b), (5.0, 10))
         finally:
             planner._amap_route = orig
             planner._ROUTE_CACHE.clear()
 
-    def test_task_prune(self):
-        """任务表：过期已完成任务被清，进行中的不动。"""
-        api.TASKS.clear()
-        now = time.time()
-        api.TASKS["old"] = {"status": "done", "_finished_at": now - api.TASK_TTL - 1}
-        api.TASKS["new"] = {"status": "done", "_finished_at": now}
-        api.TASKS["run"] = {"status": "recalling"}
-        api._prune_tasks()
-        self.assertNotIn("old", api.TASKS)
-        self.assertIn("new", api.TASKS)
-        self.assertIn("run", api.TASKS)
-        api.TASKS.clear()
+    def test_ttl_cache_lookup_distinguishes_none(self):
+        """TTLCache：负缓存值 None 也要能命中；过期后查不到。"""
+        c = TTLCache(max_size=4)
+        c.set("k", None, 60)
+        self.assertEqual(c.lookup("k"), (True, None))
+        c.set("k", 123, -1)                       # ttl<=0 立即过期
+        self.assertEqual(c.lookup("k"), (False, None))
+        c.set("k2", 7, 60)
+        self.assertEqual(c.lookup("k2"), (True, 7))
 
-    def test_rate_limit(self):
-        """按 IP 限流：同一 IP 超限被拒，别的 IP 不受影响。"""
-        api._RATE.clear()
-        orig = api.PLAN_RATE_LIMIT
-        api.PLAN_RATE_LIMIT = 2
-        try:
-            self.assertTrue(api._rate_ok("1.2.3.4"))
-            self.assertTrue(api._rate_ok("1.2.3.4"))
-            self.assertFalse(api._rate_ok("1.2.3.4"))
-            self.assertTrue(api._rate_ok("5.6.7.8"))
-        finally:
-            api.PLAN_RATE_LIMIT = orig
-            api._RATE.clear()
+    def test_issues_structured(self):
+        """校验问题：code 判断、text 展示、fatal 标记。"""
+        xs = [issues_mod.mk(issues_mod.SHELL, "空壳行程：x"),
+              issues_mod.mk(issues_mod.BUDGET_OVER, "超预算1元")]
+        self.assertTrue(issues_mod.has_fatal(xs))
+        self.assertFalse(issues_mod.has_fatal(xs[1:]))
+        self.assertEqual(issues_mod.codes(xs), ["shell", "budget_over"])
+        self.assertTrue(issues_mod.texts(xs)[1].startswith("超预算"))
+
+    def test_task_store_ttl_and_cap(self):
+        """任务表：过期已完成任务被清；总数超上限先淘汰最老已完成任务。"""
+        store = TaskStore(ttl=10, max_tasks=2)
+        now = time.time()
+        store.add("old", {"status": "done", "_finished_at": now - 11})
+        store.add("new", {"status": "done", "_finished_at": now})
+        store.add("run", {"status": "recalling"})
+        self.assertNotIn("old", store)
+        self.assertIn("new", store)
+        self.assertIn("run", store)
+        store.add("new2", {"status": "done", "_finished_at": now})
+        self.assertLessEqual(len(store), 2)       # 压到上限；"run" 进行中不能删
+        self.assertIn("run", store)
+
+    def test_rate_limiter(self):
+        """按 IP 限流：同一 IP 超限被拒，别的 IP 不受影响；limit=0 不限。"""
+        rl = RateLimiter(limit=2, window=3600)
+        self.assertTrue(rl.allow("1.2.3.4"))
+        self.assertTrue(rl.allow("1.2.3.4"))
+        self.assertFalse(rl.allow("1.2.3.4"))
+        self.assertTrue(rl.allow("5.6.7.8"))
+        self.assertTrue(RateLimiter(limit=0).allow("x"))
 
     def test_token_guard(self):
         """配了 PLAN_API_TOKEN 就必须带对；没配则不校验。"""

@@ -2,7 +2,7 @@ import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from shared import config
-from services.workflow import llm, planner, recall
+from services.workflow import issues as issues_mod, llm, planner, recall
 from services.workflow import brief as brief_mod
 from services.workflow.models import ClarificationNeeded
 from services.workflow.sample_data import SAMPLE
@@ -30,7 +30,8 @@ class TestLight(unittest.TestCase):
 
     def test_validate_empty_shell(self):
         issues = planner.validate({"destination": "成都", "pace": "slow"}, [[], []], {"over": 0})
-        self.assertTrue(any("空壳" in i for i in issues))
+        self.assertTrue(issues_mod.has_fatal(issues))
+        self.assertTrue(any("空壳" in t for t in issues_mod.texts(issues)))
 
     def test_budget_over_honest(self):
         brief = brief_mod.normalize_brief({"destination": "成都", "days": 4, "people": 2, "budget": 500})
@@ -91,7 +92,8 @@ class TestLight(unittest.TestCase):
         tr = planner.compute_transport(far_days, brief, use_amap=False)
         self.assertTrue(any(l["warning"] for r in tr["days"] for l in r["legs"]))
         issues = planner.validate(brief, far_days, {"over": 0}, tr)
-        self.assertTrue(any("交通过长" in i or "跨天距离过大" in i for i in issues))
+        self.assertTrue(any("交通过长" in i or "跨天距离过大" in i
+                            for i in issues_mod.texts(issues)))
         # 远郊大景点同等距离 → 豁免告警（但时长仍计入）
         big_days = [[poi("远郊大景点", 104.3, 30.6, area="远郊", hours=5)],
                     [poi("丙", 104.0, 30.61), poi("丁", 104.01, 30.6)]]

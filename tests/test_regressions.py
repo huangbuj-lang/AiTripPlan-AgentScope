@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from services.workflow import budget as budget_mod
 from services.workflow import brief as brief_mod
-from services.workflow import planner, region
+from services.workflow import issues as issues_mod, planner, region
 from services.workflow.planner import build_skeleton, validate
 from services.workflow.region import build_region
 from services.workflow.region_data import ROUTES
@@ -33,7 +33,8 @@ class TestRegressions(unittest.TestCase):
                 self.assertTrue(any("候选景点不足" in w for w in b["warnings"]))
                 issues = validate(b, days, bg, None)
                 for i in empty:
-                    self.assertTrue(any(f"第{i}天空缺" in x for x in issues))
+                    self.assertTrue(any(f"第{i}天空缺" in x
+                                        for x in issues_mod.texts(issues)))
 
     def test_region_tickets_only_visited(self):
         """区域游门票只按实际到达节点收，跳过的节点不算钱。"""
