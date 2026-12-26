@@ -4,13 +4,12 @@
 交通：以已排景点坐标中位数为住宿锚点（估算区、非具体酒店），逐日算锚点往返+相邻段
 距离/时长并计入每日 pace 上限，含跨天明细与超限告警；无 AMAP_KEY 用直线×1.3+城市
 速度模型估算（source=estimate），有 Key 对最终骨架段调高德驾车路线（并发+缓存，失败降级）。
-公网部署：已备 vercel.json+requirements.txt，部署到 Vercel 需用户账号授权后执行
-（vercel deploy），并在平台设置两个环境变量；或任意云服务器 `PORT=80 python3 main.py`。
+运行：本地 `python3 main.py`（http://127.0.0.1:8096）；或任意云服务器 `PORT=80 python3 main.py`。
 
 ## 代码结构（按服务模块区分，未来新服务加在 services/ 下）
 ```
 light/
-├── main.py                    根入口（本地/Vercel）
+├── main.py                    根入口（本地/服务器）
 ├── services/                  后端服务层
 │   └── workflow/              工作流服务（当前唯一服务）
 │       ├── main.py            服务入口
@@ -30,7 +29,7 @@ light/
 │   └── logging_setup.py       结构化日志
 ├── tests/                     自动化测试（含30条回归集）
 ├── 接口文档.md / 测试集.md / 测试报告.md / 区域游*.md
-└── vercel.json / requirements.txt
+└── requirements.txt
 ```
 依赖单向：api → brief/recall/planner/llm/frontend → models/sample_data → shared。
 新服务在 services/ 下新建目录，复用 shared，不与 workflow 互相导入。

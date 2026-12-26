@@ -6,7 +6,7 @@ sys.path.insert(0, str(BASE / "vendor"))
 AMAP_KEY = os.getenv("AMAP_KEY", "")
 DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 def _writable_dir(name):
-    # Vercel 等只读文件系统下回退 /tmp
+    # 只读文件系统下回退 /tmp
     for cand in (BASE / name, Path("/tmp") / f"trip-light-{name}"):
         try:
             cand.mkdir(parents=True, exist_ok=True)

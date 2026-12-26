@@ -1,4 +1,4 @@
-"""结构化日志：stdout（Vercel 运行日志可见）+ 文件（本地回放）。"""
+"""结构化日志：stdout（服务器运行日志可见）+ 文件（本地回放）。"""
 import json
 from . import config
 

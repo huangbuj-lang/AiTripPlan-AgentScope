@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""根入口（Vercel/本地）：python3 main.py；业务在 services/workflow/。"""
+"""根入口（本地/服务器）：python3 main.py；业务在 services/workflow/。"""
 import os
 from services.workflow.api import app
 
