@@ -19,6 +19,12 @@ TIER_WORDS = [("穷游",["穷游","越便宜越好","省钱"]), ("平民",["平�
 REGION_DESTINATIONS = ["川西","川藏","青甘","西北大环线","呼伦贝尔","新疆","西藏","云南全境","江南"]
 UNSUPPORTED_DESTINATIONS = ["火星","月球","外太空"]
 COASTAL_CITIES = {"三亚","海口","厦门","青岛","大连","珠海","威海","烟台","北海"}
+FATAL_PREFIX = "空壳行程"   # 致命问题前缀（校验层用它判断"不交付"）
+
+
+def has_fatal(issues):
+    """校验结果里是否有致命问题（替代原先 `"空壳" in issues[0]` 的位置/字符串嗅探）。"""
+    return any(str(i).startswith(FATAL_PREFIX) for i in (issues or []))
 
 class ClarificationNeeded(ValueError):
     """关键字段缺失：不生成、不静默默认，返回追问与已识别信息。"""
@@ -27,4 +33,4 @@ class ClarificationNeeded(ValueError):
         self.brief, self.questions = brief, questions
 
 
-__all__ = ["INTEREST_WORDS","AVOID_WORDS","COLD_WORDS","HOT_WORDS","BUDGET_TIERS","TIER_WORDS","REGION_DESTINATIONS","UNSUPPORTED_DESTINATIONS","COASTAL_CITIES","ClarificationNeeded"]
+__all__ = ["INTEREST_WORDS","AVOID_WORDS","COLD_WORDS","HOT_WORDS","BUDGET_TIERS","TIER_WORDS","REGION_DESTINATIONS","UNSUPPORTED_DESTINATIONS","COASTAL_CITIES","ClarificationNeeded","FATAL_PREFIX","has_fatal"]

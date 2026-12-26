@@ -26,16 +26,29 @@ def _amap_search(city, keyword):
                         lng=lng, lat=lat, area=p.get("adname", ""), source="amap"))
     return out
 
+def _prune_cache(days=7):
+    """清掉过期缓存文件（按 mtime），避免缓存目录只增不减。"""
+    cutoff = time.time() - days * 86400
+    for f in config.CACHE_DIR.glob("*.json"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+
+
 def recall(brief, log):
     city = brief["destination"]
-    cache_file = config.CACHE_DIR / (hashlib.md5(city.encode()).hexdigest() + ".json")
+    # 关键词先算出来再定缓存键：带"自然"会多查湿地/森林公园，不同兴趣不该共用一份缓存
+    keywords = ["景点", "公园", "博物馆", "古街"]
+    if "自然" in brief["interests"]:
+        keywords += ["湿地公园", "森林公园"]
+    cache_key = city + "|" + ",".join(keywords)
+    cache_file = config.CACHE_DIR / (hashlib.md5(cache_key.encode()).hexdigest() + ".json")
     if cache_file.exists() and time.time() - cache_file.stat().st_mtime < 7 * 86400:
         log("recall", cache="hit")
         return json.loads(cache_file.read_text()), "cache"
     if config.AMAP_KEY:
-        keywords = ["景点", "公园", "博物馆", "古街"]
-        if "自然" in brief["interests"]:
-            keywords += ["湿地公园", "森林公园"]
         try:
             with ThreadPoolExecutor(max_workers=3) as ex:
                 results = list(ex.map(lambda k: _amap_search(city, k), keywords))
@@ -45,8 +58,11 @@ def recall(brief, log):
                     if p["name"] not in seen:
                         seen.add(p["name"]); pois.append(p)
             if pois:
-                try: cache_file.write_text(json.dumps(pois, ensure_ascii=False))
-                except OSError: pass
+                try:
+                    cache_file.write_text(json.dumps(pois, ensure_ascii=False))
+                    _prune_cache()
+                except OSError:
+                    pass
                 log("recall", source="amap", calls=len(keywords), pois=len(pois))
                 return pois, "amap"
         except Exception as e:

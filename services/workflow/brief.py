@@ -6,6 +6,43 @@ from .models import *
 from .region_data import NODE_NAMES, NODE_REGION, REGION_ALIASES, ROUTES
 from .sample_data import CITIES, KNOWN_CITIES, SAMPLE
 
+# 已知目的地白名单：城市 + 区域线路 + 区域别名 + 节点名 + 不支持占位（用于校验 LLM/正则给出的目的地）
+_KNOWN_DESTINATIONS = (set(KNOWN_CITIES) | set(ROUTES) | set(REGION_ALIASES)
+                       | set(REGION_ALIASES.values()) | set(NODE_NAMES)
+                       | set(UNSUPPORTED_DESTINATIONS))
+
+
+def _to_number(v):
+    """数字归一化：int/float/纯数字字符串 → 数字；其余（"平民价"、"三天"、列表…）返回 None。"""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    if isinstance(v, str) and re.fullmatch(r"-?\d+(\.\d+)?", v.strip()):
+        s = v.strip()
+        return float(s) if "." in s else int(s)
+    return None
+
+
+def _to_str_list(v):
+    """列表归一化：["美食", "", "自然"] / "美食,自然" → 去空去重的中文标签列表。"""
+    if isinstance(v, str):
+        v = re.split(r"[,，、/\s]+", v)
+    if not isinstance(v, list):
+        return []
+    out = []
+    for x in v:
+        s = str(x).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _clean_destination(v):
+    """目的地归一化：必须是已知城市/区域/节点，否则丢弃（LLM 编的或正则误切的都不收）。"""
+    d = str(v or "").strip().removesuffix("市")
+    return d if d in _KNOWN_DESTINATIONS else ""
+
 def parse_text(text):
     """规则解析：只填用户明确说过/可直接推断的字段，缺失留 None 交策略层。"""
     b = {"destination":"", "days":None, "people":None, "budget":None, "pace":None,
@@ -159,13 +196,38 @@ def normalize_brief(raw):
         if isinstance(v, str): v = v.strip()
         if v in (None, "", [], 0): continue
         b[k] = v
-    b["destination"] = str(b.get("destination") or "").strip().removesuffix("市")
+    raw_dest = str(raw.get("destination") or "").strip()
+    if raw_dest:   # 表单显式给了目的地（非空白）：信任用户（不套白名单），只做"市"后缀归一
+        b["destination"] = raw_dest.removesuffix("市")
+    else:          # 由规则/LLM 推断出来的目的地：必须在白名单里，否则丢弃去追问
+        b["destination"] = _clean_destination(b.get("destination"))
     if b["destination"] in REGION_ALIASES or b["destination"] in ("云南",):
         b["destination"] = REGION_ALIASES.get(b["destination"], "云南环线")
         b["trip_type"] = "region"
     elif b["destination"] in ROUTES:
         b["trip_type"] = "region"
     b["assumptions"], b["warnings"], b["questions"] = [], [], []
+    # --- 归一化：LLM / 表单送来的值先洗成 Brief 期望的类型，脏值丢弃（不猜），
+    #     否则后面的 int()/float()/set() 会直接崩（曾出现 budget="平民价" → 400） ---
+    b["days"] = _to_number(b.get("days"))
+    people = _to_number(b.get("people"))
+    b["people"] = int(people) if people is not None else None
+    budget_raw = b.get("budget")
+    budget_num = _to_number(budget_raw)
+    if budget_raw is not None and budget_num is None:
+        # 预算写成档位词（"平民价"/"宽裕"）：识别成档位，数值留空交给后面按档位估算
+        for tier, words in TIER_WORDS:
+            if any(w in str(budget_raw) for w in words):
+                b["budget_tier"] = b.get("budget_tier") or tier
+                break
+        b["assumptions"].append(f"预算写法非数字（{budget_raw}），按档位估算")
+    b["budget"] = int(budget_num) if budget_num is not None else None
+    b["interests"] = _to_str_list(b.get("interests"))
+    b["avoid"] = _to_str_list(b.get("avoid"))
+    b["pace"] = b.get("pace") if b.get("pace") in ("slow", "normal", "fast") else None
+    b["popularity_pref"] = (b.get("popularity_pref") if b.get("popularity_pref") in ("cold", "hot", "any")
+                            else "any")
+    b["budget_tier"] = b.get("budget_tier") if b.get("budget_tier") in BUDGET_TIERS else None
     # --- 拦截层：非法/不支持/无目的地 ---
     if text and len(re.findall(r"[\u4e00-\u9fa5]", text)) < 2 and not b["destination"]:
         raise ValueError("无法理解需求，请重新描述（例如：成都4天2人预算6000）")

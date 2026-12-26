@@ -3,6 +3,8 @@ import json
 from shared import config
 from .llm_client import deepseek
 from .planner import compute_transport
+from .textcheck import missing_days
+from .models import has_fatal
 
 def express(brief, days, budget, transport=None):
     if transport is None:
@@ -19,7 +21,7 @@ def express(brief, days, budget, transport=None):
                 f"偏好{brief['interests']}避开{brief['avoid']}。\n骨架：\n{skeleton}\n"
                 f"交通：{json.dumps(transport, ensure_ascii=False)}\n"
                 f"预算：{json.dumps(budget, ensure_ascii=False)}")
-            if all(f"第{i+1}天" in txt for i in range(len(days))):
+            if not missing_days(txt, len(days)):   # 每天都写到才算完整（支持"第 1 天/第一天"）
                 return txt, "deepseek"
         except Exception:
             pass
@@ -76,5 +78,5 @@ def review(brief, days, budget, issues, plan_text):
     return {"source": "rule", "issues": issues, "interest_hit": f"{hit}/{len(names)}",
             "avoid_hit": avoid_hit,
             "avg_popularity": round(sum(cold) / len(cold), 1) if cold else 0,
-            "verdict": "FAIL" if issues and "空壳" in issues[0] else ("有问题" if issues else "通过")}
+            "verdict": "FAIL" if has_fatal(issues) else ("有问题" if issues else "通过")}
 

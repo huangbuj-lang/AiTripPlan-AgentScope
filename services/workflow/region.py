@@ -6,9 +6,11 @@
 import json, math
 from concurrent.futures import ThreadPoolExecutor
 from shared import config
-from .planner import _amap_route, dist_km
+from .planner import _amap_route, dist_km, _cached_route
 from .budget import RATES, solve_budget   # 档位单价表与降档循环（城市/区域共用，见 budget.py）
 from .region_data import ROUTES
+from .textcheck import missing_days
+from .models import has_fatal
 
 DRIVE_LIMIT_MIN = {  # 每日驾驶上限（分钟）：自驾最严，包车司机专业可放宽
     "self_drive": {"slow": 300, "normal": 420, "fast": 540},
@@ -123,11 +125,9 @@ def _resolve_legs(itinerary, route):
     amap = {}
     if config.AMAP_KEY and specs:
         def fetch(d):
-            try:
-                return id(d), _amap_route(d["from"], d["to"])
-            except Exception:
-                return id(d), None
-        with ThreadPoolExecutor(max_workers=4) as ex:
+            """单段取高德路线；失败由 _cached_route 内部重试并只做短 TTL 负缓存（不永久降级）。"""
+            return id(d), _cached_route(d["from"], d["to"])
+        with ThreadPoolExecutor(max_workers=3) as ex:   # 并发降到 3，避开个人 Key 的 QPS 上限
             amap = dict(ex.map(fetch, specs))
     for d in itinerary:
         if d["stay"]:
@@ -257,7 +257,7 @@ def express_region(brief, days_names, budget, transport, route_info):
                 f"出行方式{transport['transport_mode']}。\n骨架：\n{skeleton}\n"
                 f"交通：{json.dumps(transport, ensure_ascii=False)}\n"
                 f"预算：{json.dumps(budget, ensure_ascii=False)}")
-            if all(f"第{i+1}天" in txt for i in range(len(days_names))):
+            if not missing_days(txt, len(days_names)):   # 每天都写到才算完整
                 return txt, "deepseek"
         except Exception:
             pass
@@ -298,5 +298,4 @@ def review_region(brief, days_names, budget, issues, plan_text):
         except Exception:
             pass
     return {"source": "rule", "issues": issues,
-            "verdict": "FAIL" if issues and "空壳" in issues[0]
-                       else ("有问题" if issues else "通过")}
+            "verdict": "FAIL" if has_fatal(issues) else ("有问题" if issues else "通过")}

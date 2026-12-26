@@ -5,6 +5,7 @@
 距离/时长并计入每日 pace 上限，含跨天明细与超限告警；无 AMAP_KEY 用直线×1.3+城市
 速度模型估算（source=estimate），有 Key 对最终骨架段调高德驾车路线（并发+缓存，失败降级）。
 运行：本地 `python3 main.py`（http://127.0.0.1:8096）；或任意云服务器 `PORT=80 python3 main.py`。
+接口保护：`PLAN_API_TOKEN`（设了才校验，请求头 `X-Api-Token` 或 `?token=`）、`PLAN_RATE_LIMIT`（每 IP 每小时提交上限，默认 300，0=不限）。
 
 ## 代码结构（按服务模块区分，未来新服务加在 services/ 下）
 ```

@@ -1,5 +1,5 @@
 """确定性规划引擎：打分、排日、预算、交通、校验（纯代码管约束）。"""
-import json, math, urllib.parse, urllib.request
+import json, math, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from shared import config
 from .models import COASTAL_CITIES
@@ -61,7 +61,12 @@ PACE = {"slow": (2, 3, 7), "normal": (3, 5, 9), "fast": (4, 7, 11)}
 TRANSPORT_WARN_MINUTES = 45
 TRANSPORT_WARN_KM = 15
 DETOUR_FACTOR = 1.3
-_ROUTE_CACHE = {}
+# 高德路线缓存：成功缓存 7 天；失败（限流/抖动）只负缓存 2 分钟并先重试 2 次。
+# 原先是"失败也永久缓存 None"→ 一次并发限流就让同一段永远走估算（实测 31% 路段）。
+_ROUTE_CACHE = {}       # key -> (过期时间戳, (km, minutes) 或 None)
+ROUTE_OK_TTL = 7 * 86400
+ROUTE_FAIL_TTL = 120
+ROUTE_RETRY = 2
 
 def _median(vals):
     s = sorted(vals); n = len(s)
@@ -118,16 +123,33 @@ def _amap_route(a, b):
         raise ValueError(f"amap route failed: {data.get('info', 'no path')}")
     return float(paths[0]["distance"]) / 1000, max(1, math.ceil(float(paths[0]["duration"]) / 60))
 
+def _cached_route(a, b):
+    """带 TTL 与重试的高德路线：成功缓存 7 天，失败后退避重试 2 次、再负缓存 2 分钟。
+    返回 (km, minutes) 或 None（None 表示本次取不到，调用方降级估算）。
+    """
+    key = (round(a["lng"], 4), round(a["lat"], 4), round(b["lng"], 4), round(b["lat"], 4))
+    now = time.time()
+    hit = _ROUTE_CACHE.get(key)
+    if hit and hit[0] > now:            # 未过期（成功值或短负缓存）直接用
+        return hit[1]
+    for attempt in range(ROUTE_RETRY + 1):
+        try:
+            val = _amap_route(a, b)
+            _ROUTE_CACHE[key] = (now + ROUTE_OK_TTL, val)
+            return val
+        except Exception:
+            time.sleep(0.2 * (attempt + 1))   # 退避，避开 QPS 限流再试
+    _ROUTE_CACHE[key] = (now + ROUTE_FAIL_TTL, None)   # 负缓存只活 2 分钟
+    if len(_ROUTE_CACHE) > 2000:        # 顺手清过期项，防缓存无限长
+        for k in [k for k, v in _ROUTE_CACHE.items() if v[0] <= now]:
+            _ROUTE_CACHE.pop(k, None)
+    return None
+
+
 def _route_leg(a, b, use_amap):
     if not use_amap or not config.AMAP_KEY:
         return estimate_leg(a, b)
-    key = (round(a["lng"], 4), round(a["lat"], 4), round(b["lng"], 4), round(b["lat"], 4))
-    if key not in _ROUTE_CACHE:
-        try:
-            _ROUTE_CACHE[key] = _amap_route(a, b)
-        except Exception:
-            _ROUTE_CACHE[key] = None  # 失败也缓存，避免同一进程逐段重试
-    hit = _ROUTE_CACHE[key]
+    hit = _cached_route(a, b)
     if not hit:
         return estimate_leg(a, b)
     return _leg_dict(a, b, dist_km(a, b), hit[0], hit[1], "驾车（高德）", "amap")
@@ -147,7 +169,7 @@ def compute_transport(days, brief=None, use_amap=None):
         if day:
             specs += [(i, a, b) for a, b in zip([anchor] + list(day), list(day) + [anchor])]
     if use_amap and config.AMAP_KEY and specs:  # 只对最终骨架段调用，并发封顶
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:   # 并发 3：个人 Key QPS 有限，4 并发实测会限流
             legs = list(ex.map(lambda s: _route_leg(s[1], s[2], True), specs))
     else:
         legs = [estimate_leg(a, b) for _, a, b in specs]
