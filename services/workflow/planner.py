@@ -3,6 +3,7 @@ import json, math, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from shared import config
 from .models import COASTAL_CITIES
+from .budget import RATES, solve_budget   # 档位单价表与降档循环（城市/区域共用，见 budget.py）
 
 def effective_pace(brief):
     """节奏上限 = pace 档位 ∩ 出行人/场景约束（老人/午睡/无障碍收紧）。"""
@@ -199,6 +200,9 @@ def _optimize_transport(days, brief, max_pts, max_int, limit_min):
     pts = {p["name"]: p for d in days for p in d}
     pts[anchor["name"]] = anchor
     leg = {(a, b): estimate_leg(pts[a], pts[b]) for a in pts for b in pts if a != b}
+    # 自环补 0：搜索时若出现空天，seq=[锚点]+[]+[锚点] 会查 (锚点,锚点)，a != b 的循环里没有这项，
+    # 之前这里抛 KeyError（城市游 9~12 天实测崩溃）。补偿后空天能算代价，再由 feasible 决定收不收。
+    leg[(anchor["name"], anchor["name"])] = {"minutes": 0, "warning": False}
 
     def day_cost(day):
         if not day:
@@ -208,6 +212,8 @@ def _optimize_transport(days, brief, max_pts, max_int, limit_min):
                    for x, y in zip(seq, seq[1:]))
 
     def feasible(day, cap):
+        if not day:   # 不允许空天：空天会生成"第N天："空行程（搜索换点挪天时必须排除）
+            return False
         if len(day) > cap or sum(p["intensity"] for p in day) > max_int:
             return False
         seq = [anchor["name"]] + [p["name"] for p in day] + [anchor["name"]]
@@ -296,31 +302,32 @@ def build_skeleton(brief, pois):
         days.append(today)
         if today: prev_last = today[-1]
     days = _optimize_transport(days, brief, max_pts, max_int, limit_min)
+    # 候选景点不够时尾部会出现空天：明示出来（不静默交付"第N天："空行程）
+    empty_days = [str(i) for i, d in enumerate(days, 1) if not d]
+    if empty_days:
+        brief.setdefault("warnings", []).append(
+            f"候选景点不足，第{'、'.join(empty_days)}天暂无安排，建议减少天数或放宽目的地")
     people, nd = brief["people"], brief["days"]
     tickets = sum(p["ticket"] for day in days for p in day) * people
     # 预算引擎：按档位定餐饮/住宿单价；超支先自动降档（明示），仍超才报超支
-    RATES = {"穷游": (70, 150), "平民": (100, 220), "标准": (120, 320),
-             "宽裕": (200, 550), "高端": (350, 1000)}
-    tier_order = ["高端", "宽裕", "标准", "平民", "穷游"]
-    tier = brief.get("budget_tier") or "标准"
-    downgraded = []
-    while True:
+    def cost_of(tier):
+        """城市口径试算：返回 (小计, 分项字典)；交通按每天 60 元市内交通估算。"""
         food_rate, hotel_rate = RATES[tier]
         food = food_rate * people * nd
         hotel = hotel_rate * math.ceil(people / 2) * max(0, nd - 1)
         transit = 60 * nd
-        subtotal = tickets + food + hotel + transit
-        total = round(subtotal * 1.1)
-        if not brief["budget"] or total <= brief["budget"] or tier == "穷游":
-            break
-        nxt = tier_order[tier_order.index(tier) + 1]
-        downgraded.append(f"{tier}→{nxt}档（餐饮{food_rate}→{RATES[nxt][0]}元/人/天，"
-                          f"住宿{hotel_rate}→{RATES[nxt][1]}元/间/晚）")
-        tier = nxt
-    budget = dict(tickets=round(tickets), food=food, hotel=hotel, transit=transit,
-                  contingency=round(subtotal * 0.1), total=total, limit=brief["budget"],
-                  tier=tier, downgraded=downgraded,
-                  over=max(0, total - brief["budget"]) if brief["budget"] else 0)
+        return tickets + food + hotel + transit, dict(tickets=round(tickets), food=food,
+                                                      hotel=hotel, transit=transit)
+
+    def note(tier, nxt):
+        """降档说明（城市口径：写明餐饮/住宿单价怎么变）。"""
+        return (f"{tier}→{nxt}档（餐饮{RATES[tier][0]}→{RATES[nxt][0]}元/人/天，"
+                f"住宿{RATES[tier][1]}→{RATES[nxt][1]}元/间/晚）")
+
+    tier, downgraded, subtotal, total, contingency, over, detail = solve_budget(
+        brief, cost_of, note)
+    budget = dict(**detail, contingency=contingency, total=total, limit=brief["budget"],
+                  tier=tier, downgraded=downgraded, over=over)
     return days, budget
 
 def validate(brief, days, budget, transport=None):
@@ -334,6 +341,8 @@ def validate(brief, days, budget, transport=None):
     if transport is None and names:  # 校验阶段只用估算，不额外调高德
         transport = compute_transport(days, brief, use_amap=False)
     for i, day in enumerate(days, 1):
+        if not day:   # 空天：候选不足（build_skeleton 已在 warnings 里明示），校验要记一条
+            issues.append(f"第{i}天空缺：候选景点不足，建议减少天数")
         if sum(p["intensity"] for p in day) > max_int:
             issues.append(f"第{i}天强度超限")
         for a, b in zip(day, day[1:]):

@@ -7,6 +7,7 @@ import json, math
 from concurrent.futures import ThreadPoolExecutor
 from shared import config
 from .planner import _amap_route, dist_km
+from .budget import RATES, solve_budget   # 档位单价表与降档循环（城市/区域共用，见 budget.py）
 from .region_data import ROUTES
 
 DRIVE_LIMIT_MIN = {  # 每日驾驶上限（分钟）：自驾最严，包车司机专业可放宽
@@ -17,10 +18,10 @@ DRIVE_LIMIT_MIN = {  # 每日驾驶上限（分钟）：自驾最严，包车司
 }
 ALT_GAIN_WARN = 800      # 睡高一晚爬升超过此值告警（高原适应）
 ALT_SLEEP_WARN = 4000    # 睡高超过此值告警
-RATES = {"穷游": (70, 150), "平民": (100, 220), "标准": (120, 320),
-         "宽裕": (200, 550), "高端": (350, 1000)}  # 餐饮元/人/天, 住宿元/间/晚
 CHARTER_DAY = {"穷游": 700, "平民": 850, "标准": 1000, "宽裕": 1300, "高端": 1800}
 GROUP_DAY = {"穷游": 300, "平民": 400, "标准": 500, "宽裕": 700, "高端": 1000}  # 元/人/天含车住吃
+STAY_VISIT_MINUTES = 480   # 停留日（不赶路）按当地游览 8 小时计
+DRIVE_VISIT_MINUTES = 120  # 行车日按 2 小时游览计，其余时间在路上
 
 def drive_limit(brief):
     mode = brief.get("transport_mode") or "charter"
@@ -174,8 +175,10 @@ def build_region(brief):
                                 "mode": {"self_drive": "自驾", "charter": "包车",
                                          "group": "跟团", "public": "公共交通"}.get(mode, mode),
                                 "source": leg["source"], "warning": over}],
-            "total_minutes": leg["minutes"], "visit_minutes": 0 if d["stay"] else 120,
-            "total_minutes_with_visit": leg["minutes"] + (0 if d["stay"] else 120),
+            "total_minutes": leg["minutes"],
+            "visit_minutes": STAY_VISIT_MINUTES if d["stay"] else DRIVE_VISIT_MINUTES,
+            "total_minutes_with_visit": leg["minutes"] + (STAY_VISIT_MINUTES if d["stay"]
+                                                          else DRIVE_VISIT_MINUTES),
             "pace_limit_minutes": limit, "over_limit": over,
             "sleep_at": b["name"], "sleep_altitude": b["alt"],
             "highlight": b["highlight"]})
@@ -183,12 +186,15 @@ def build_region(brief):
         issues.append("空壳行程：区域节点为空")
     # ---- 预算：车辆口径按出行方式三选一 ----
     people, nd = brief["people"], brief["days"]
-    tickets = sum(s["ticket"] for s in variant["stops"]) * people
-    tier_order = ["高端", "宽裕", "标准", "平民", "穷游"]
-    tier = brief.get("budget_tier") or "标准"
-    downgraded = []
+    # 门店按实际到达的节点收：跳过的节点（_fit_days 里路过不停留）不计门票
+    visited = set()
+    for d in itinerary:
+        visited.add(d["from"]["name"]); visited.add(d["to"]["name"])
+    tickets = sum(s["ticket"] for s in variant["stops"] if s["name"] in visited) * people
     vehicles = max(1, math.ceil(people / 5))
-    while True:
+
+    def cost_of(tier):
+        """区域口径试算：返回 (小计, 分项字典)；车辆费按出行方式（跟团/包车/公交/自驾）算。"""
         food_rate, hotel_rate = RATES[tier]
         if mode == "group":
             vehicle = GROUP_DAY[tier] * people * nd
@@ -209,17 +215,18 @@ def build_region(brief):
             food = food_rate * people * nd
             hotel = hotel_rate * math.ceil(people / 2) * max(0, nd - 1)
             vehicle_label = "油费+过路费"
-        subtotal = tickets + food + hotel + vehicle
-        total = round(subtotal * 1.1)
-        if not brief["budget"] or total <= brief["budget"] or tier == "穷游":
-            break
-        nxt = tier_order[tier_order.index(tier) + 1]
-        downgraded.append(f"{tier}→{nxt}档（餐饮/住宿/车辆同步降档）")
-        tier = nxt
-    budget = dict(tickets=round(tickets), food=food, hotel=hotel, transit=vehicle,
-                  transit_label=vehicle_label, contingency=round(subtotal * 0.1),
-                  total=total, limit=brief["budget"], tier=tier, downgraded=downgraded,
-                  over=max(0, total - brief["budget"]) if brief["budget"] else 0)
+        return tickets + food + hotel + vehicle, dict(
+            tickets=round(tickets), food=food, hotel=hotel, transit=vehicle,
+            transit_label=vehicle_label)
+
+    def note(tier, nxt):
+        """降档说明（区域口径：餐饮/住宿/车辆三项一起降）。"""
+        return f"{tier}→{nxt}档（餐饮/住宿/车辆同步降档）"
+
+    tier, downgraded, subtotal, total, contingency, over, detail = solve_budget(
+        brief, cost_of, note)
+    budget = dict(**detail, contingency=contingency, total=total, limit=brief["budget"],
+                  tier=tier, downgraded=downgraded, over=over)
     if budget["over"]:
         issues.append(f"超预算{budget['over']}元")
     sources = {l["source"] for l in legs if l["source"] != "stay"}
