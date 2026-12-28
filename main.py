@@ -1,10 +1,11 @@
-#!/usr/bin/env python3
-"""根入口（本地/服务器）：python3 main.py；业务在 services/workflow/。"""
+"""根入口：python main.py 启动服务（端口取 PORT，默认 8100）。"""
 import os
-from services.workflow.api import app
+
+from app.main import app
 
 __all__ = ["app"]
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8096")))
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8100")))

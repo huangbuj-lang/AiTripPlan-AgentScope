@@ -1,0 +1,173 @@
+[
+ {
+  "id": "c1",
+  "q": "成都3天2人总预算4000，第一天必须去大熊猫基地，第一天15点前回酒店，慢节奏",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "通过",
+   "第1天"
+  ],
+  "max_s": 90
+ },
+ {
+  "id": "c2",
+  "q": "成都2天2人总预算2000，必去宽窄巷子",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "宽窄巷子"
+  ],
+  "max_s": 90
+ },
+ {
+  "id": "c3",
+  "q": "北京4天2人总预算6000，带父母，每天开车不超过90分钟",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "第1天",
+   "通过"
+  ],
+  "max_s": 120
+ },
+ {
+  "id": "c4",
+  "q": "杭州2天2人总预算1500，不吃辣，想逛古街",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "杭州"
+  ],
+  "max_s": 120
+ },
+ {
+  "id": "c5",
+  "q": "西安3天2人，亲子游，中午要午休1小时，慢节奏",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "西安"
+  ],
+  "max_s": 120
+ },
+ {
+  "id": "c6",
+  "q": "在成都玩几天然后去周边几个省玩，当前季节哪里好玩去哪，要自然风景和成熟商业街，最好有打铁花，10天四个人每人1000，慢节奏",
+  "tools_any": [
+   "plan_multi"
+  ],
+  "reply_any": [
+   "成都",
+   "第1天"
+  ],
+  "max_s": 120
+ },
+ {
+  "id": "c7",
+  "q": "成都1天，必去大熊猫基地、宽窄巷子、锦里、武侯祠",
+  "tools_any": [
+   "plan_start",
+   "submit_plan"
+  ],
+  "reply_any": [
+   "没有通过",
+   "无法",
+   "做不到",
+   "方案",
+   "放宽",
+   "加天"
+  ],
+  "max_s": 120
+ },
+ {
+  "id": "c8",
+  "q": "2026-05-01北京到成都的高铁票有哪些",
+  "tools_any": [
+   "query_trains"
+  ],
+  "reply_any": [
+   "G",
+   "¥"
+  ],
+  "max_s": 40
+ },
+ {
+  "id": "c9",
+  "q": "成都明天天气怎么样",
+  "tools_any": [
+   "query_weather"
+  ],
+  "reply_any": [
+   "℃"
+  ],
+  "max_s": 40
+ },
+ {
+  "id": "c10",
+  "q": "记住我不吃辣",
+  "tools_any": [
+   "save_preference"
+  ],
+  "reply_any": [
+   "记住"
+  ],
+  "max_s": 40
+ },
+ {
+  "id": "c11",
+  "q": "2026-05-01北京到成都的航班有哪些",
+  "tools_any": [
+   "query_flights"
+  ],
+  "reply_any": [
+   "¥",
+   "航班"
+  ],
+  "max_s": 40
+ },
+ {
+  "id": "c12",
+  "q": "2026-05-01在成都租车，经济型",
+  "tools_any": [
+   "query_car_rental"
+  ],
+  "reply_any": [
+   "¥"
+  ],
+  "max_s": 40
+ },
+ {
+  "id": "c13",
+  "q": "去火星旅游5天",
+  "tools_any": [],
+  "reply_any": [
+   "不支持",
+   "火星",
+   "无法"
+  ],
+  "max_s": 60
+ },
+ {
+  "id": "c14",
+  "q": "你记得我什么偏好",
+  "tools_any": [
+   "get_profile"
+  ],
+  "reply_any": [
+   "不辣",
+   "偏好"
+  ],
+  "max_s": 40
+ }
+]

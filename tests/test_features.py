@@ -1,0 +1,232 @@
+"""新功能单测：票务/天气/工具分发/对话 agent 循环（不连外网，用假数据）。"""
+import json
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from app.features.chat.services import agent, tools
+from app.features.ticket import repository as ticket_repo
+from app.features.ticket.services import query as ticket_query
+from app.features.weather.services import qweather
+
+
+class TestTicketWeather(unittest.TestCase):
+    """票务文字格式化 + 天气文字拼接。"""
+
+    def test_trains_text(self):
+        """有票 → 逐行列出；无票 → 给提示。"""
+        orig = ticket_repo.query_trains
+        ticket_repo.query_trains = lambda *a, **k: [{"train_number": "G351", "seat_type": "二等座",
+                                                     "departure_time": "2026-05-01 06:30:00",
+                                                     "arrival_time": "2026-05-01 14:45:00",
+                                                     "price": 796.0, "remaining_seats": 128}]
+        try:
+            txt = ticket_query.trains_text("北京", "成都", "2026-05-01")
+        finally:
+            ticket_repo.query_trains = orig
+        self.assertIn("G351", txt)
+        self.assertIn("二等座", txt)
+        self.assertIn("¥796", txt)
+
+        ticket_repo.query_trains = lambda *a, **k: []
+        try:
+            self.assertIn("没查到", ticket_query.trains_text("北京", "成都", "2026-05-01"))
+        finally:
+            ticket_repo.query_trains = orig
+
+    def test_weather_text(self):
+        """天气工具结果按天拼成文字。"""
+        orig = qweather.forecast
+        qweather.forecast = lambda city, days=3: {"city": "成都", "days": [
+            {"date": "2026-12-28", "temp": "4~10℃", "day": "晴", "night": "多云", "wind": "北风2级",
+             "humidity": "60", "precip": "0"}]}
+        try:
+            txt = qweather.brief_text("成都", 3)
+        finally:
+            qweather.forecast = orig
+        self.assertIn("成都", txt)
+        self.assertIn("2026-12-28", txt)
+        self.assertIn("4~10℃", txt)
+
+
+class TestChatAgent(unittest.TestCase):
+    """对话 agent：LLM 调工具 → 回填结果 → 生成最终回复。"""
+
+    def test_tool_round_trip(self):
+        """假模型第一轮要求查天气，第二轮给答案。"""
+        from app.core import config, llm
+        orig_key, orig_chat, orig_exec = config.DEEPSEEK_KEY, llm.chat, tools.execute
+        calls = {"n": 0}
+
+        def fake_chat(messages, tools=None, max_tokens=0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "query_weather", "arguments": json.dumps({"city": "成都"})}}]}
+            return {"role": "assistant", "content": "成都明天晴，4~10℃。"}
+
+        config.DEEPSEEK_KEY = "fake"
+        llm.chat = fake_chat
+        tools.execute = lambda name, args, session=None: "成都 明天 晴 4~10℃" if name == "query_weather" else "?"
+        try:
+            reply, used = agent.handle("成都明天天气")
+        finally:
+            config.DEEPSEEK_KEY, llm.chat, tools.execute = orig_key, orig_chat, orig_exec
+        self.assertIn("成都", reply)
+        self.assertEqual(used, ["query_weather"])
+
+
+class TestPlanSession(unittest.TestCase):
+    """排程工具会话：需求解析 → 试排 → 提交校验（无 Key 走示例数据）。"""
+
+    def test_start_preview_submit(self):
+        from app.features.chat.services.plan_tools import PlanSession
+        s = PlanSession()
+        start = s.start("成都3天2人预算3000，第一天必须去大熊猫基地，慢节奏")
+        self.assertIn("需求：成都 3天 2人", start)
+        self.assertIn("候选池", start)
+        names = [p["name"] for p in s.pois[:2]]
+        pv = s.preview(1, [f"{n} 120" for n in names])
+        self.assertIn("第1天试排", pv)
+        bad = s.submit([{"day": 1, "stops": [f"{names[0]} 120"]}])   # 只排 1 天（应为 3 天）
+        self.assertIn("未通过校验", bad)
+        self.assertIn("天数", bad)
+
+    def test_preview_limit(self):
+        """day_preview 每会话最多 3 次，第 4 次提示改用 submit_plan。"""
+        from app.features.chat.services.plan_tools import PlanSession
+        s = PlanSession()
+        s.start("成都2天2人预算2000")
+        name = s.pois[0]["name"]
+        for _ in range(3):
+            self.assertIn("第1天试排", s.preview(1, [f"{name} 120"]))
+        self.assertIn("试排次数已用完", s.preview(1, [f"{name} 120"]))
+
+    def test_leg_limit(self):
+        """drive_leg 每会话最多 6 次，第 7 次提示直接提交。"""
+        from app.features.chat.services.plan_tools import PlanSession
+        s = PlanSession()
+        s.start("成都2天2人预算2000")
+        a, b = s.pois[0]["name"], s.pois[1]["name"]
+        for _ in range(6):
+            self.assertIn("分钟", s.leg(a, b))
+        self.assertIn("查车程次数已用完", s.leg(a, b))
+
+
+class TestMultiCity(unittest.TestCase):
+    """多城天数分配与预算按天分摊。"""
+
+    def test_allocate_days(self):
+        """每城至少 2 天，总天数守恒，分高的多分。"""
+        from app.features.plan.services.multi import allocate_days
+        cities = [{"city": "成都", "score": 90}, {"city": "毕节", "score": 81}, {"city": "汉中", "score": 80}]
+        a = allocate_days(cities, 10)
+        self.assertEqual(sum(a), 10)
+        self.assertTrue(all(x >= 2 for x in a))
+        self.assertGreaterEqual(a[0], a[1])
+        self.assertEqual(allocate_days(cities, 3), [1, 1, 1])
+        self.assertEqual(allocate_days(cities, 4), [2, 1, 1])
+
+    def test_sub_brief_budget_and_blocked(self):
+        """子需求：预算按天摊；blocked 全局天换算成本地天。"""
+        from app.features.plan.services.multi import _sub_brief
+        brief = {"destination": "成都", "days": 10, "people": 4, "budget": 4000, "scope": "multi_city",
+                 "blocked": [{"day": 2, "start": "15:00", "end": "23:00", "title": "回酒店"},
+                             {"day": 5, "start": "10:00", "end": "12:00", "title": "占用"},
+                             {"day": 9, "start": "10:00", "end": "12:00", "title": "占用"}]}
+        sb = _sub_brief(brief, "毕节", 3, offset=4, total_days=10)
+        self.assertEqual(sb["destination"], "毕节")
+        self.assertEqual(sb["days"], 3)
+        self.assertEqual(sb["budget"], 1200)
+        self.assertEqual(sb["scope"], "single_city")
+        self.assertEqual(sb["blocked"], [{"day": 1, "start": "10:00", "end": "12:00", "title": "占用"}])
+
+
+class TestEvidence(unittest.TestCase):
+    """活动线索：高德为空时走网页检索，并标注“线索”。"""
+
+    def test_events_web_fallback(self):
+        from app.features.evidence.services import events
+        orig_amap, orig_web = events.amap.search_poi, events.web_search
+        events.amap.search_poi = lambda city, kw, n=25: []
+        events.web_search = lambda q, must_have="", limit=5: [
+            {"title": "成都灯会 打铁花", "snippet": "每晚 19:00 开演", "url": "http://x"}]
+        try:
+            txt = events.events_text("成都", "打铁花")
+        finally:
+            events.amap.search_poi, events.web_search = orig_amap, orig_web
+        self.assertIn("线索", txt)
+        self.assertIn("成都灯会", txt)
+        self.assertIn("官方", txt)
+
+
+class TestCityGuard(unittest.TestCase):
+    """候选池串市防护。"""
+
+    def test_same_city(self):
+        from app.features.plan.services.nodes.pool import _same_city
+        self.assertTrue(_same_city({"area": "玄武区"}, "南京"))
+        self.assertTrue(_same_city({"area": "中山市"}, "中山"))
+        self.assertFalse(_same_city({"area": "中山市"}, "南京"))
+        self.assertTrue(_same_city({"area": ""}, "南京"))
+
+
+class TestGlobalChecks(unittest.TestCase):
+    """多城全局终验与人群海拔阈值。"""
+
+    def test_clean_reply(self):
+        """模型吐出的伪工具调用标记被截掉。"""
+        from app.features.chat.services.agent import _clean_reply
+        self.assertEqual(_clean_reply("你好<｜｜DSML｜｜ calls>"), "你好")
+        self.assertEqual(_clean_reply("正常回答"), "正常回答")
+
+    def test_handle_llm_error(self):
+        """模型服务异常（如 402/429）不抛 500，返回可读提示。"""
+        from unittest import mock
+        from app.features.chat.services import agent
+        with mock.patch.object(agent, "_run", side_effect=RuntimeError("boom")):
+            reply, used = agent.handle("hi")
+        self.assertIn("模型服务暂时不可用", reply)
+        self.assertEqual(used, [])
+
+    def test_hard_soft_split(self):
+        """硬约束（天数/必去/重复）与软风险（转场）分开；硬失败不产出方案。"""
+        from app.features.plan.services.multi import _hard_soft, _sub_brief
+        brief = {"days": 3, "must_see": ["西湖"]}
+        by_pid = {"p1": {"name": "西湖"}, "p2": {"name": "人民公园"}}
+        parts = [({"city": "杭州"}, 2, {}, {"days": [{"day": 1, "stops": [{"pid": "p1"}, {"pid": "p2"}]},
+                                                    {"day": 2, "stops": [{"pid": "p2"}]}]}, by_pid, "rule", {})]
+        hard, soft = _hard_soft(brief, parts, [{"day": 1}, {"day": 2}], [{"from": "杭州", "to": "黄山", "minutes": 300}])
+        self.assertTrue(any("总天数不符" in x for x in hard))
+        self.assertTrue(any("重复" in x for x in hard))
+        self.assertTrue(any("转场" in x for x in soft))
+        sb = _sub_brief(brief, "黄山", 2, offset=2, total_days=3)
+        self.assertEqual(sb["must_see"], [])              # 非锚点城市不强制必去
+
+    def test_alt_limits(self):
+        """带老人/小孩收紧海拔；否则默认。"""
+        from app.features.plan.services.multi import _alt_limits
+        self.assertEqual(_alt_limits("带父母去玩"), (2000.0, 2800.0))
+        self.assertEqual(_alt_limits("和女朋友去"), (1500.0, 3500.0))
+
+    def test_verify_global(self):
+        """总天数不符 / 必去缺失 / 跨城重复 / 长转场 都能查出来。"""
+        from app.features.plan.services.multi import _verify_global
+        brief = {"days": 3, "must_see": ["西湖"]}
+        by_pid = {"p1": {"name": "西湖"}, "p2": {"name": "人民公园"}}
+        parts = [({"city": "杭州"}, 2, {}, {"days": [{"day": 1, "stops": [{"pid": "p1"}, {"pid": "p2"}]},
+                                                    {"day": 2, "stops": [{"pid": "p2"}]}]}, by_pid, "rule", {})]
+        all_days = [{"day": 1}, {"day": 2}]
+        legs = [{"from": "杭州", "to": "黄山", "minutes": 300}]
+        issues = _verify_global(brief, parts, all_days, legs)
+        txt = "；".join(issues)
+        self.assertIn("总天数不符", txt)
+        self.assertNotIn("必去点", txt)
+        self.assertIn("重复出现", txt)
+        self.assertIn("转场", txt)
+
+
+if __name__ == "__main__":
+    unittest.main()
