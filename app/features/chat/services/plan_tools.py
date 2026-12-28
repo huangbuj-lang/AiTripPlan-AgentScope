@@ -52,6 +52,23 @@ class PlanSession:
         self.text = str(text or "")
         try:
             self.brief = parse_brief({"text": self.text})
+            if self.brief.get("trip_type") == "region":      # 内置环线：模型按天数/偏好/必去挑变体 → 直接给骨架
+                from ...plan.services.nodes import build_region_plan
+                from ...plan.services.nodes.region import choose_variant, variant_days
+                variant, vwhy, vsrc = choose_variant(self.brief)
+                plan, by_pid, info = build_region_plan(self.brief, variant=variant)
+                self.pois, self.by_pid, self.data_source = list(by_pid.values()), by_pid, "region-seed"
+                body = template_text(self.brief, plan, by_pid, info)
+                self.result = {"days": [[by_pid[s["pid"]]["name"] for s in d["stops"]] for d in plan["days"]],
+                               "text": body, "transport": {"source": "region-seed"}, "budget": {}, "issues": [],
+                               "region": True, "variant": info.get("route_name")}
+                from ...plan.models import ROUTES
+                others = [f"{v['name']}（约{variant_days(v)}天）" for v in ROUTES[self.brief["destination"]]["variants"]
+                          if v["name"] != info.get("route_name")]
+                return ("内置环线「%s」｜变体选择依据：%s｜共 %d 天｜里程约 %s 公里。按下面骨架直接答复，不用 submit_plan。"
+                        % (info.get("route_name"), vwhy, len(plan["days"]), info.get("total_km"))
+                        + ("\n其它可换变体：" + "、".join(others) + "（用户说换哪条我就换）" if others else "")
+                        + "\n" + body[:1500])
             self.pois, self.by_pid, self.data_source = build_pool(self.brief)
         except ClarificationNeeded as e:
             return "需要向用户追问（先问清楚，不要自己猜）：" + "；".join(e.questions)

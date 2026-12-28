@@ -27,8 +27,8 @@ def keyword_hits(city, keyword):
         return int(cached.get("n", 0))
     n = 0
     for attempt in range(2):
-        _throttle()
-        try:
+        try:                     # 限流已在 app.core.amap._get（全局令牌桶）做，这里不再重复 sleep
+
             n = len(amap.search_poi(city, keyword, 25))
             break
         except Exception:

@@ -19,7 +19,7 @@ TOOLS = [
             "date_hint": {"type": "string", "description": "月份/日期提示，可空"}}, "required": ["city", "keyword"]}}},
     {"type": "function", "function": {
         "name": "plan_multi",
-        "description": "多城市/周边省排程：传入用户原话，程序自动选城市（数据打分）→ 分天数 → 每城排程并硬约束校验 → 合成一条路线（含城际车程与预算）。用户说「X玩完去周边几个省/几个城市串着玩」时用这个。",
+        "description": "多城市/周边省排程：传入用户原话。程序备候选城市与数据（距离/气候/海拔/内容命中/建议停留）→ 模型定去哪几城、各几天（含点名城市必进）→ 程序复核并逐城排程校验 → 合成一条路线（含城际车程、预算、选城理由）。用户说「X玩完去周边几个省/几个城市串着玩」或点名多座城市时用这个。",
         "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "用户需求原话"}},
                        "required": ["text"]}}},
     {"type": "function", "function": {
@@ -35,7 +35,7 @@ TOOLS = [
             "required": ["anchor"]}}},
     {"type": "function", "function": {
         "name": "plan_start",
-        "description": "排行程第1步：把用户原话完整传入，解析需求并返回候选景点池（名称/标签/建议分钟/评分）。必须先调这个。",
+        "description": "排行程第1步：把用户原话完整传入，解析需求并返回候选景点池（名称/标签/建议分钟/评分）。必须先调这个。若目的地是内置环线（川西/新疆/西藏等）则直接返回按天数和偏好挑好的环线骨架（不用再 submit_plan）。",
         "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "用户的需求原话"}},
                        "required": ["text"]}}},
     {"type": "function", "function": {

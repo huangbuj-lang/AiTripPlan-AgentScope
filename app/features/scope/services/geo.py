@@ -25,11 +25,22 @@ def distance_km(a, b):
 
 
 def anchor(name):
-    """锚点城市 → {city, province, adcode, lng, lat}；查不到返回 None。"""
+    """锚点城市 → {city, province, adcode, lng, lat}；查不到返回 None。
+
+    高德行政区划会返回一堆同名/模糊结果（如「西安」→ 西安区(牡丹江)、西安市(陕西)；「重庆」→ 重庆城区/重庆郊县/重庆市(直辖市)）：
+    所以优先取「名字去掉市后全等且 level 是 city/province」的那条，其次才退回第一个 city，最后 d[0]。
+    """
     d = amap.district(name, 0)
     if not d:
         return None
-    hit = next((x for x in d if x["level"] in ("city", "district")), d[0])
+    key = str(name or "").strip().removesuffix("市")
+
+    def norm(x):
+        return (x.get("name") or "").removesuffix("市")
+
+    hit = (next((x for x in d if norm(x) == key and x["level"] in ("city", "province")), None)
+           or next((x for x in d if x["level"] == "city"), None)
+           or d[0])
     pt = _point(hit["center"])
     if not pt:
         return None

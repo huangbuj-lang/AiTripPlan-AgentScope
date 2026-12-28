@@ -1,5 +1,12 @@
-"""高德 Web 服务客户端（公共类）：POI 2.0 搜索 + 驾车路线（只做 HTTP 与字段归一化）。"""
+"""高德 Web 服务客户端（公共类）：POI 2.0 搜索 + 驾车路线（只做 HTTP 与字段归一化）。
+
+限流：高德个人 Key QPS≈3 —— 这里加全局令牌桶（每秒 AMAP_QPS 个令牌）+ 并发闸（AMAP_CONCURRENCY），
+超出的请求排队等待而不是直接失败；调用方不需要自己 sleep 重试（重试仍保留作兜底）。
+"""
 import json
+import os
+import threading
+import time
 import urllib.parse
 import urllib.request
 
@@ -8,12 +15,36 @@ from app.core import config
 POI_URL = "https://restapi.amap.com/v5/place/text"
 DRIVE_URL = "https://restapi.amap.com/v3/direction/driving"
 
+_QPS = float(os.getenv("AMAP_QPS", "3"))            # 每秒放行多少请求（个人 Key≈3）
+_CONC = int(os.getenv("AMAP_CONCURRENCY", "2"))     # 同时在途的请求数
+_LOCK = threading.Lock()
+_TOKENS = _QPS                                      # 当前桶里的令牌（启动时给满一桶）
+_LAST_TS = time.monotonic()
+_SEM = threading.BoundedSemaphore(_CONC)
+
+
+def _acquire():
+    """取一个令牌：不够就按补令牌的速度小步 sleep 等（全局队列，线程安全）。"""
+    global _TOKENS, _LAST_TS
+    while True:
+        with _LOCK:
+            now = time.monotonic()
+            _TOKENS = min(_QPS, _TOKENS + (now - _LAST_TS) * _QPS)
+            _LAST_TS = now
+            if _TOKENS >= 1:
+                _TOKENS -= 1
+                return
+            wait = (1 - _TOKENS) / _QPS
+        time.sleep(min(wait, 0.25))
+
 
 def _get(url, params, timeout=10):
-    """GET 高德接口 → JSON；status!=1 抛 RuntimeError。"""
+    """GET 高德接口 → JSON；排队限流后发请求；status!=1 抛 RuntimeError。"""
     q = urllib.parse.urlencode({**params, "key": config.AMAP_KEY})
-    with urllib.request.urlopen(f"{url}?{q}", timeout=timeout) as r:
-        data = json.loads(r.read().decode())
+    with _SEM:                       # 并发闸：最多 2 个在途
+        _acquire()                   # 令牌桶：全局限速 3 请求/秒，等不到就排队
+        with urllib.request.urlopen(f"{url}?{q}", timeout=timeout) as r:
+            data = json.loads(r.read().decode())
     if str(data.get("status")) != "1":
         raise RuntimeError(f"高德返回错误：{data.get('info')}")
     return data

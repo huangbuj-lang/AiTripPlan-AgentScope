@@ -16,8 +16,8 @@ from .nodes.pool import _score
 from ..models import ClarificationNeeded
 from ...scope.services import rank as scope_rank
 
-MAX_CITIES = 3        # 一次最多串几个城市（锚点 + 2 个）
-MIN_DAYS = 2          # 跨城时每个城市至少几天
+MAX_CITIES = 5        # 硬上限（保险丝）：连同出发地最多几座城；实际去几城由模型按数据决定
+MIN_DAYS = 2          # 跨城时每个城市至少几天（allocate_days 的下限；模型给的更少会被拉回 1 天起）
 
 
 def _best_city_order(cities, mode="driving"):
@@ -187,29 +187,36 @@ def plan_multi(text, hop=2, start_date=""):
     except ValueError as e:
         return {"error": str(e)}
     if brief["trip_type"] != "city":
-        return {"error": "内置环线走 /api/plan 单线路排程"}
+        return {"error": "内置环线在对话入口由 plan_start 直接给（变体由模型按天数和偏好选）"}
     anchor = brief["destination"]
-    from ...scope.services import geo as scope_geo
-    geo_anchor = scope_geo.anchor(anchor) or {"lng": 0, "lat": 0}
     days = int(brief["days"] or 5)
     alt_safe, alt_high = _alt_limits(brief.get("text"))
-    res = scope_rank.expand(anchor, days, start_date, "", brief.get("interests") or [],
-                            brief.get("keywords") or [], hop, alt_safe=alt_safe, alt_high=alt_high)
-    picked = res.get("picked") or []
-    if not picked:
-        return {"error": f"周边没找到合适城市：{res.get('note')}"}
-    cities = [{"city": anchor, "province": "", "km": 0, "score": 90.0, "reason": "出发城市",
-               "lng": float(geo_anchor["lng"]), "lat": float(geo_anchor["lat"])}] + picked[:MAX_CITIES - 1]
-    cities = _best_city_order(cities, brief.get("transport_mode") or "driving") if len(cities) > 2 else cities
-    alloc = allocate_days(cities, days)
+    from ...scope.services import select as city_select
+    sel = city_select.choose_cities(brief, anchor, days, start_date, alt_safe, alt_high)
+    cities = sel.get("cities") or []
+    if not cities:
+        return {"error": f"周边没找到合适城市：{(sel.get('scope') or {}).get('note')}"}
+    res = sel.get("scope") or {}
+    emit_log({"stage": "multi_select", "source": sel.get("source"), "cities": [c["city"] for c in cities],
+              "days": [c.get("days") for c in cities]})
+    # 模型给过天数就用它的（已校成正好 days）；程序兜底（days=None）才按分数分天
+    if any(not c.get("days") for c in cities):
+        alloc = allocate_days(cities, days)
+    else:
+        alloc = [int(c["days"]) for c in cities]
+    for c, d in zip(cities, alloc):
+        c["days"] = d
+    if len(cities) > 2:
+        cities = _best_city_order(cities, brief.get("transport_mode") or "driving")   # 按驾车里程穷举更省的先后顺序
+    alloc = [int(c["days"]) for c in cities]
     from concurrent.futures import ThreadPoolExecutor
 
-    # 各城 (offset, 天数) 先算好 → 线程池并发排程（城市互相独立）；并发 3 路（高德 QPS≈3、LLM 并发也有限）
+    # 各城 (offset, 天数) 先算好 → 线程池并发排程（城市互相独立）；并发 5 路，高德与模型各自全局队列限流
     jobs, off = [], 0
     for c, d in zip(cities, alloc):
         jobs.append((c, d, off))
         off += d
-    with ThreadPoolExecutor(max_workers=min(3, max(1, len(jobs)))) as ex:
+    with ThreadPoolExecutor(max_workers=min(MAX_CITIES, max(1, len(jobs)))) as ex:
         outs = list(ex.map(lambda j: _plan_city(brief, j[0], j[1], j[2], days), jobs))
 
     all_days, all_pois, issues, subtotal, legs, parts = [], {}, [], 0, [], []
@@ -294,8 +301,16 @@ def plan_multi(text, hop=2, start_date=""):
         lines.append(f"超预算 {round(subtotal - brief["budget"])} 元（已降到最低档仍不够，可减少天数或提高预算）。")
     if brief.get("keywords"):
         lines.append("你提到的「" + "、".join(brief["keywords"]) + "」属于活动/演出类：排程里没有当作已确认项目，可调 search_events 查线索（高德优先+网页），并标注需官方确认。")
-    lines.append("说明：城市取舍由程序按 可达/当季气候/内容/海拔 打分给出；每天安排经硬约束校验。")
+    lines.append("选城理由（模型按程序给的数据定，程序复核）：" +
+                 "；".join(f"{c['city']} {c['days']}天（{c.get('why') or '按数据入选'}）" for c in cities))
+    if sel.get("skipped"):
+        lines.append("没选：" + "；".join(f"{x['name']}（{x['why']}）" for x in sel["skipped"]))
+    if sel.get("summary"):
+        lines.append("整体取舍：" + str(sel["summary"]))
+    lines.append("说明：候选城市与数据（距离/气候/海拔/内容命中/建议停留）由程序算出，去哪几城、各几天由模型定，"
+                 "程序复核（总天数、城数上限、点名城市必进、海拔红线）；每天安排经硬约束校验。")
     if issues:
         lines.append("需要留意：" + "；".join(issues[:4]))
     return {"brief": brief, "cities": cities, "alloc": alloc, "days": all_days, "legs": legs,
-            "budget_total": subtotal, "issues": issues, "text": "\n".join(lines), "scope": res}
+            "budget_total": subtotal, "issues": issues, "text": "\n".join(lines), "scope": res,
+            "select": {"source": sel.get("source"), "skipped": sel.get("skipped"), "summary": sel.get("summary")}}

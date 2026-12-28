@@ -228,5 +228,109 @@ class TestGlobalChecks(unittest.TestCase):
         self.assertIn("转场", txt)
 
 
+class TestCitySelect(unittest.TestCase):
+    """混合选城：程序备数据 → 模型定城数/天数 → 程序校验，不合法回落程序排序。"""
+
+    ROWS = [
+        {"city": "成都", "province": "四川省", "km": 0, "score": 99.0, "lng": 104.07, "lat": 30.57, "altitude": 500.0,
+         "temp": 8.0, "precip_mm": 0.3, "sunshine_h": 5.0, "hits": {"自然": 10}, "reason": "出发城市"},
+        {"city": "陇南", "province": "甘肃省", "km": 322, "score": 64.2, "lng": 104.9, "lat": 33.4, "altitude": 997.0,
+         "temp": 4.1, "precip_mm": 0.2, "sunshine_h": 7.8, "hits": {"自然": 6}, "reason": "推荐"},
+        {"city": "昭通", "province": "云南省", "km": 361, "score": 62.8, "lng": 103.7, "lat": 27.3, "altitude": 1934.0,
+         "temp": 6.0, "precip_mm": 0.1, "sunshine_h": 7.8, "hits": {}, "reason": "推荐"},
+    ]
+
+    def _brief(self, text="成都玩2天，再去周边几个省玩5天，7天2人预算6000"):
+        return {"text": text, "days": 7, "people": 2, "pace": "slow", "interests": ["自然"], "keywords": [],
+                "must_see": [], "budget_tier": "标准"}
+
+    def test_est_days(self):
+        from app.features.scope.services import select
+        self.assertEqual(select.est_days({"hits": {"自然": 16}}), 3)
+        self.assertEqual(select.est_days({"hits": {"自然": 12}}), 2)
+        self.assertEqual(select.est_days({"hits": {"自然": 6}}), 2)
+        self.assertEqual(select.est_days({"hits": {}}), 1)
+
+    def test_normalize_days(self):
+        """模型给的天数加起来不对时，按规定总数重新分配（每城至少 1 天）。"""
+        from app.features.scope.services import select
+        self.assertEqual(select._normalize_days([{"days": 9}], 7), [7])
+        self.assertEqual(select._normalize_days([{"days": 5}, {"days": 1}], 7), [5, 2])
+        self.assertEqual(select._normalize_days([{"days": 1}, {"days": 1}], 2), [1, 1])
+        out = select._normalize_days([{"days": 3}, {"days": 2}, {"days": 1}], 9)
+        self.assertEqual(sum(out), 9)
+        self.assertTrue(all(x >= 1 for x in out))
+
+    def test_fallback_without_llm(self):
+        """没模型 Key：走程序兜底（出发地 + 综合分前 2 城），天数留给 multi 去分。"""
+        from unittest import mock
+        from app.features.scope.services import select
+        with mock.patch.object(select, "collect_candidates", return_value=(list(self.ROWS), {"picked": [], "note": ""})), \
+             mock.patch.object(select, "named_cities", return_value=[]), \
+             mock.patch.object(select.config, "DEEPSEEK_KEY", ""):
+            sel = select.choose_cities(self._brief(), "成都", 7, "", 1500.0, 3500.0)
+        self.assertEqual(sel["source"], "program")
+        self.assertEqual([c["city"] for c in sel["cities"]], ["成都", "陇南", "昭通"])
+        self.assertIsNone(sel["cities"][0]["days"])
+
+    def test_llm_pick_ok(self):
+        """模型选了城市和天数：出发地排第一，天数被校成正好 7 天。"""
+        from unittest import mock
+        from app.features.scope.services import select
+        fake = '{"cities":[{"name":"昭通","days":3,"why":"气候好"},{"name":"成都","days":4,"why":"出发地"}],' \
+               '"skipped":[{"name":"陇南","why":"海拔偏高"}],"summary":"少城慢玩"}'
+        with mock.patch.object(select, "collect_candidates", return_value=(list(self.ROWS), {"picked": [], "note": ""})), \
+             mock.patch.object(select, "named_cities", return_value=[]), \
+             mock.patch.object(select.config, "DEEPSEEK_KEY", "x"), \
+             mock.patch.object(select, "deepseek", return_value=fake):
+            sel = select.choose_cities(self._brief(), "成都", 7, "", 1500.0, 3500.0)
+        self.assertEqual(sel["source"], "llm")
+        self.assertEqual([c["city"] for c in sel["cities"]], ["成都", "昭通"])
+        self.assertEqual(sum(c["days"] for c in sel["cities"]), 7)
+        self.assertEqual(sel["skipped"][0]["name"], "陇南")
+        self.assertTrue(sel["summary"])
+
+    def test_llm_pick_invalid_falls_back(self):
+        """模型漏了点名城市 → 判不合法 → 回落程序兜底。"""
+        from unittest import mock
+        from app.features.scope.services import select
+        fake = '{"cities":[{"name":"成都","days":7,"why":"x"}],"skipped":[]}'
+        rows = self.ROWS + [{"city": "西安", "province": "陕西省", "km": 600, "score": 60.0, "lng": 108.9, "lat": 34.3,
+                             "altitude": 385.0, "temp": 5.0, "precip_mm": 0.2, "sunshine_h": 6.0, "hits": {}, "named": True}]
+        with mock.patch.object(select, "collect_candidates", return_value=(rows, {"picked": [], "note": ""})), \
+             mock.patch.object(select, "named_cities", return_value=[{"city": "西安", "province": "陕西省", "lng": 108.9, "lat": 34.3}]), \
+             mock.patch.object(select.config, "DEEPSEEK_KEY", "x"), \
+             mock.patch.object(select, "deepseek", return_value=fake):
+            sel = select.choose_cities(self._brief("成都玩2天，再去西安玩"), "成都", 7, "", 1500.0, 3500.0)
+        self.assertEqual(sel["source"], "program")
+        self.assertIn("西安", [c["city"] for c in sel["cities"]])
+
+
+class TestRegionVariant(unittest.TestCase):
+    """内置环线：模型/规则挑变体（4 天川西 → 最短的小环线），点名节点能命中对应变体。"""
+
+    def test_text_named_variant(self):
+        from unittest import mock
+        from app.features.plan.services.nodes import region
+        b = {"destination": "川西", "days": 4, "text": "川西4天，想去稻城亚丁", "people": 2, "pace": "slow",
+             "interests": [], "must_see": ["稻城亚丁"]}
+        with mock.patch.object(region.config, "DEEPSEEK_KEY", ""):
+            v, why, src = region.choose_variant(b)
+        self.assertIn("稻城亚丁", v["name"])
+        self.assertEqual(src, "text")
+
+    def test_short_days_picks_shortest(self):
+        from unittest import mock
+        from app.features.plan.services.nodes import region
+        b = {"destination": "川西", "days": 4, "text": "川西4天2人预算4000", "people": 2, "pace": "slow",
+             "interests": [], "must_see": []}
+        with mock.patch.object(region.config, "DEEPSEEK_KEY", ""):
+            v, why, src = region.choose_variant(b)
+        self.assertEqual(v["name"], "川西小环线")
+        plan, by_pid, info = region.build_region_plan(b, variant=v)
+        self.assertEqual(len(plan["days"]), 4)
+        self.assertEqual(info["route_name"], "川西小环线")
+
+
 if __name__ == "__main__":
     unittest.main()
