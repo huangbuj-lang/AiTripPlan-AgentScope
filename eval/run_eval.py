@@ -31,7 +31,9 @@ def chat(msg, timeout=300):
 def judge(c, secs, tools, reply):
     """判一条：工具命中 + 关键词命中 + 不超时。"""
     ok_t = (not c.get("tools_any")) or any(t in tools for t in c["tools_any"])
-    ok_r = any(k in reply for k in c.get("reply_any", [])) if c.get("reply_any") else True
+    # 关键词比对去掉空白（“第 1 天” 与 “第1天” 视为同一条，别因空格判死）
+    flat = lambda x: "".join(str(x).split())
+    ok_r = any(flat(k) in flat(reply) for k in c.get("reply_any", [])) if c.get("reply_any") else True
     ok_s = secs <= c.get("max_s", 120)
     return ok_t and ok_r and ok_s, {"tool": ok_t, "reply": ok_r, "speed": ok_s}
 

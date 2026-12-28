@@ -332,5 +332,89 @@ class TestRegionVariant(unittest.TestCase):
         self.assertEqual(info["route_name"], "川西小环线")
 
 
+class TestWideScope(unittest.TestCase):
+    """大范围/长时间：省份→省会多城、全国→分段总览、30 天不静默夹 15、过年→日期、7-14 取上限。"""
+
+    def _p(self, text):
+        from unittest import mock
+        from app.features.plan.services.nodes import brief
+        with mock.patch.object(brief.config, "DEEPSEEK_KEY", ""):
+            return brief.parse_brief({"text": text})
+
+    def test_month_30_days_not_clamped(self):
+        b = self._p("从四川出发去旅行一个月，就在过年这一个月的时间里，你有什么推荐吗")
+        self.assertEqual(b["destination"], "成都")
+        self.assertEqual(b["trip_type"], "city")
+        self.assertEqual(b["days"], 30)
+        self.assertEqual(b["scope"], "multi_city")
+        self.assertEqual(b["start_date"], "2027-02-06")
+        self.assertTrue(any("四川" in a for a in b["assumptions"]))
+
+    def test_overview_nationwide(self):
+        b = self._p("全国旅行安排，时间不定，预算不定，要把中国全部体验一个遍")
+        self.assertEqual(b["trip_type"], "overview")
+        self.assertEqual(b["destination"], "全国")
+        self.assertIsNone(b["days"])
+
+    def test_days_range_takes_upper(self):
+        b = self._p("我想去川西旅行大概7-14天吧")
+        self.assertEqual(b["trip_type"], "region")
+        self.assertEqual(b["days"], 14)
+        self.assertEqual(b.get("days_range"), "7-14")
+
+    def test_20_days_not_clamped(self):
+        self.assertEqual(self._p("成都出发旅行20天，2人")["days"], 20)
+
+    def test_overview_fallback_text(self):
+        from app.features.plan.services.nodes import overview
+        from unittest import mock
+        with mock.patch.object(overview.config, "DEEPSEEK_KEY", ""):
+            t = overview.build_overview({"text": "全国旅行", "days": None})
+        self.assertIn("分段总览", t)
+        self.assertGreaterEqual(t.count("- **"), 8)
+
+
+class TestRegionNights(unittest.TestCase):
+    """环线长天数：每站按分配住多晚，不再把最后一站堆满；含起点/终点；预算门票去重。"""
+
+    def _b(self, days):
+        return {"destination": "川西", "days": days, "text": "川西14天自驾", "people": 2, "pace": "normal",
+                "interests": [], "must_see": [], "budget_tier": "标准", "budget": 9000}
+
+    def test_14_days_distributed(self):
+        from app.features.plan.services.nodes import region
+        from unittest import mock
+        b = self._b(14)
+        with mock.patch.object(region.config, "DEEPSEEK_KEY", ""):
+            v = region.ROUTES["川西"]["variants"][1]          # 川西南线·稻城亚丁（8 个中间节点）
+            plan, by_pid, info = region.build_region_plan(b, variant=v)
+        self.assertEqual(len(plan["days"]), 14)
+        nights = region.allocate_nights(b, v)
+        self.assertEqual(sum(nights), 14)
+        self.assertTrue(all(n >= 1 for n in nights))
+        self.assertLessEqual(max(nights), 5)
+        names = [[by_pid[s["pid"]]["name"] for s in d["stops"]] for d in plan["days"]]
+        self.assertEqual(names[0], ["雅安"])
+        run, best = 1, 1
+        for a, c in zip(names, names[1:]):
+            run = run + 1 if a == c else 1
+            best = max(best, run)
+        self.assertLessEqual(best, 3)                      # 同站连续停留不超过 3 天（不堆成 7 天）
+        self.assertEqual(info["start"], "成都")
+        self.assertTrue(info["nights"])
+
+    def test_region_budget_dedup_ticket(self):
+        from app.features.plan.services.nodes import region
+        from unittest import mock
+        b = self._b(14)
+        with mock.patch.object(region.config, "DEEPSEEK_KEY", ""):
+            v = region.ROUTES["川西"]["variants"][1]
+            plan, by_pid, info = region.build_region_plan(b, variant=v)
+            bud = region.region_budget(b, plan, by_pid)
+        self.assertIn("门票", bud["detail"])
+        self.assertTrue(bud["basis"]["住宿"])
+        self.assertEqual(bud["detail"]["门票"], 266 * 2)   # 南线只有稻城亚丁收费，连住多日也只算一次
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,21 @@ def _fmt_stops(stops):
     return out
 
 
+def region_budget_text(budget):
+    """环线预算 → 给用户的文本行（数字旁写口径：明细 + 每项怎么算的）。"""
+    d = budget.get("detail") or {}
+    basis = budget.get("basis") or {}
+    lines = ["", f"## 预算：约 {budget['total']} 元（含 {budget.get('contingency', 0)} 元机动预留）"]
+    lines.append(f"- 门票约 {d.get('门票', 0)} 元（{basis.get('门票', '按节点门票价')}）")
+    lines.append(f"- 餐饮约 {d.get('餐饮', 0)} 元（{basis.get('餐饮', '按档位估算')}）")
+    lines.append(f"- 住宿约 {d.get('住宿', 0)} 元（{basis.get('住宿', '按档位估算')}）")
+    for x in budget.get("downgraded") or []:
+        lines.append(f"- {x}")
+    if budget.get("over"):
+        lines.append(f"- 超预算 {budget['over']} 元（已降到最低档仍超）")
+    return "\n".join(lines)
+
+
 class PlanSession:
     """一次对话请求内的排程会话：需求/候选池/上次提交结果都放这里。"""
 
@@ -52,23 +67,35 @@ class PlanSession:
         self.text = str(text or "")
         try:
             self.brief = parse_brief({"text": self.text})
-            if self.brief.get("trip_type") == "region":      # 内置环线：模型按天数/偏好/必去挑变体 → 直接给骨架
+            if self.brief.get("trip_type") == "overview":     # 全国/中国全境：分段总览（不硬塞天数）
+                from ...plan.services.nodes import build_overview
+                body = build_overview(self.brief)
+                self.data_source = "overview"
+                self.result = {"overview": True, "text": body, "budget": {}, "issues": []}
+                return ("全国范围：程序已生成「分段线路总览」（不是每日行程）。请按下面线路整理给用户："
+                        "每条给线路名、约几天、城市、最佳季节、一句特色；最后请用户挑一段，再给那一段排每日行程。"
+                        "\n" + body[:1800])
+            if self.brief.get("trip_type") == "region":      # 内置环线：模型按天数/偏好/必去挑变体 → 骨架 + 预算
                 from ...plan.services.nodes import build_region_plan
-                from ...plan.services.nodes.region import choose_variant, variant_days
+                from ...plan.services.nodes.region import choose_variant, region_budget, variant_days
                 variant, vwhy, vsrc = choose_variant(self.brief)
                 plan, by_pid, info = build_region_plan(self.brief, variant=variant)
                 self.pois, self.by_pid, self.data_source = list(by_pid.values()), by_pid, "region-seed"
-                body = template_text(self.brief, plan, by_pid, info)
+                budget = region_budget(self.brief, plan, by_pid)
+                body = template_text(self.brief, plan, by_pid, info) + region_budget_text(budget)
                 self.result = {"days": [[by_pid[s["pid"]]["name"] for s in d["stops"]] for d in plan["days"]],
-                               "text": body, "transport": {"source": "region-seed"}, "budget": {}, "issues": [],
+                               "text": body, "transport": {"source": "region-seed"}, "budget": budget, "issues": [],
                                "region": True, "variant": info.get("route_name")}
                 from ...plan.models import ROUTES
                 others = [f"{v['name']}（约{variant_days(v)}天）" for v in ROUTES[self.brief["destination"]]["variants"]
                           if v["name"] != info.get("route_name")]
-                return ("内置环线「%s」｜变体选择依据：%s｜共 %d 天｜里程约 %s 公里。按下面骨架直接答复，不用 submit_plan。"
-                        % (info.get("route_name"), vwhy, len(plan["days"]), info.get("total_km"))
+                return ("内置环线「%s」｜变体选择依据：%s｜从 %s 出发、回 %s｜共 %d 天｜里程约 %s 公里。"
+                        "按下面骨架直接答复（不用 submit_plan）：每天去哪按骨架顺序，停留多日的是安排好的慢玩停留；"
+                        "预算数字必须用下面程序算好的、数字旁写口径。"
+                        % (info.get("route_name"), vwhy, info.get("start"), info.get("end"),
+                           len(plan["days"]), info.get("total_km"))
                         + ("\n其它可换变体：" + "、".join(others) + "（用户说换哪条我就换）" if others else "")
-                        + "\n" + body[:1500])
+                        + "\n" + body[:1800])
             self.pois, self.by_pid, self.data_source = build_pool(self.brief)
         except ClarificationNeeded as e:
             return "需要向用户追问（先问清楚，不要自己猜）：" + "；".join(e.questions)

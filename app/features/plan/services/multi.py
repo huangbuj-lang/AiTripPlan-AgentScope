@@ -295,7 +295,7 @@ def plan_multi(text, hop=2, start_date=""):
     if legs:
         lines.append("城际移动：" + "；".join(f"{x['from']}→{x['to']} 约{x['km']}公里/{x['minutes']}分钟（{x['source']}）" for x in legs))
         km_sum = sum(float(x.get("km") or 0) for x in legs)
-        lines.append(f"城际交通估算：自驾约 ¥{round(km_sum)}（按 1 元/公里油费+过路，4人摊；高铁/机票另计）")
+        lines.append(f"城际交通估算：自驾约 ¥{round(km_sum)}（按 1 元/公里油费+过路，{brief.get('people') or 2} 人摊；高铁/机票另计）")
     lines.append(f"合计约 {subtotal} 元（门票+餐饮+住宿+10%预留；预算为估算，住宿按套计；降档由程序自动完成，见上）")
     if brief.get("budget") and subtotal > brief["budget"]:
         lines.append(f"超预算 {round(subtotal - brief["budget"])} 元（已降到最低档仍不够，可减少天数或提高预算）。")

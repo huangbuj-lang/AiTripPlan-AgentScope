@@ -26,7 +26,7 @@ TOOLS = [
         "name": "expand_scope",
         "description": "把「周边几个省/当季哪里好玩就去哪」展开成候选城市排名：程序按高德行政区划 + Open-Meteo 过去5年同期气候 + 关键词景点密度打分（不是模型猜）。返回推荐城市+理由。",
         "parameters": {"type": "object", "properties": {
-            "anchor": {"type": "string", "description": "锚点城市，如 成都"},
+            "anchor": {"type": "string", "description": "出发城市，如 成都"},
             "days": {"type": "integer", "description": "总共玩几天"},
             "start_date": {"type": "string", "description": "出发日期 YYYY-MM-DD，可不填"},
             "interests": {"type": "array", "items": {"type": "string"}, "description": "兴趣，如 自然、夜景"},
@@ -35,7 +35,7 @@ TOOLS = [
             "required": ["anchor"]}}},
     {"type": "function", "function": {
         "name": "plan_start",
-        "description": "排行程第1步：把用户原话完整传入，解析需求并返回候选景点池（名称/标签/建议分钟/评分）。必须先调这个。若目的地是内置环线（川西/新疆/西藏等）则直接返回按天数和偏好挑好的环线骨架（不用再 submit_plan）。",
+        "description": "排行程第1步：把用户原话完整传入，解析需求并返回候选景点池（名称/标签/建议分钟/评分）。必须先调这个。若目的地是内置环线（川西/新疆/西藏等）则直接返回按天数和偏好挑好的环线骨架与预算（不用再 submit_plan）；若用户说全国/中国全境，则返回全国分段线路总览。",
         "parameters": {"type": "object", "properties": {"text": {"type": "string", "description": "用户的需求原话"}},
                        "required": ["text"]}}},
     {"type": "function", "function": {

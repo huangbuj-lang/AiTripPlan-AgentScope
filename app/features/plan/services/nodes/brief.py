@@ -16,8 +16,20 @@ FORM_FIELDS = ("destination", "days", "people", "budget", "budget_per_person", "
                "must_see", "popularity_pref", "transport_mode",
                "room_price", "meal_price", "start_date")
 _CN = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+# “全国/中国全境”类说法 → 分段总览（不是具体城市）
+NATIONWIDE = ("全国", "中国", "全中国", "全国各地", "全国旅行", "全国游", "中国全境", "整个中国")
+# 只说了省份（如“从四川出发/去云南”）时：按省会当出发地/落脚点，并按多城排（省会有同名直辖市不在此表）
+PROVINCE_CAPITAL = {"河北": "石家庄", "山西": "太原", "内蒙古": "呼和浩特", "辽宁": "沈阳", "吉林": "长春",
+                    "黑龙江": "哈尔滨", "江苏": "南京", "浙江": "杭州", "安徽": "合肥", "福建": "福州",
+                    "江西": "南昌", "山东": "济南", "河南": "郑州", "湖北": "武汉", "湖南": "长沙",
+                    "广东": "广州", "广西": "南宁", "海南": "海口", "四川": "成都", "贵州": "贵阳",
+                    "云南": "昆明", "西藏": "拉萨", "陕西": "西安", "甘肃": "兰州", "青海": "西宁",
+                    "宁夏": "银川", "新疆": "乌鲁木齐"}
+# 春节（大年初一）日期表：用户说“过年/春节”时换算成出发日（只到 2030）
+SPRING_FESTIVAL = {"2026": "2026-02-17", "2027": "2027-02-06", "2028": "2028-01-26",
+                   "2029": "2029-02-13", "2030": "2030-02-03"}
 
-BRIEF_PROMPT = """你是旅行需求解析器。把用户的话解析为 JSON，只填用户明确说过的，没说的填 null（数组填 []）。
+BRIEF_PROMPT = """你是旅行需求解析器。今天是 {today}。把用户的话解析为 JSON，只填用户明确说过的，没说的填 null（数组填 []）。
 结构：
 {"destination":"城市名(锚点/唯一城市)","days":整数,"people":整数,"budget":整数总预算,"budget_per_person":整数每人预算,
  "scope":"single_city|multi_city","scope_area":"周边几个省","keywords":["打铁花","商业街"],"pace":"slow|normal|fast",
@@ -25,12 +37,18 @@ BRIEF_PROMPT = """你是旅行需求解析器。把用户的话解析为 JSON，
  "interests":["从 自然/人文/美食/购物/摄影/海滨/室内/夜景 选"],"avoid":["不想去的原词"],
  "must_see":["点名必须去的景点原名"],"blocked":[{"day":1,"start":"15:00","end":"23:00","title":"回酒店"}],
  "day_start":"HH:MM","day_end":"HH:MM","lunch_break_min":整数,"max_drive_min":整数,"diet":["忌口原话"],
- "room_price":整数(元/间/晚，用户说的实际住宿价),"meal_price":整数(元/人/天，用户说的实际餐饮标准),"start_date":"YYYY-MM-DD(出发日)"}
+ "room_price":整数(元/间/晚，用户说的实际住宿价),"meal_price":整数(元/人/天，用户说的实际餐饮标准),"start_date":"YYYY-MM-DD(出发日)",
+ "days_range":"7-14(用户说几天到几天时填原范围；days 填范围上限，比如 7-14天 → days=14、days_range='7-14')"}
 规则："第一天下午3点前回酒店"→blocked day1 15:00-23:00；"每天开车不超过1.5小时"→max_drive_min=90；
 "中午回酒店午休1小时"→lunch_break_min=60；没说 pace 填 null。
 "每个人预算1000"/"人均1000"→budget_per_person=1000 且 budget 填 null（不要自己乘人数，程序会换算）；budget 只填用户明确说的总预算。
 "周边几个省/附近几个省/顺路去周边玩"→scope=multi_city、scope_area 填原话、destination 填锚点城市；只提一个城市→scope=single_city。
 "打铁花/汉服/滑雪/看演出"这类具体玩法→keywords。
+"一个月"→days=30；"半个月"→15；"一周"→7；"两周"→14；"7-14天/大概十来天"这种范围→days 取上限、days_range 填范围。
+只说省份（"从四川出发""去云南玩"）→destination 填省会（四川→成都、云南→昆明），scope 填 multi_city；"四川/云南…"不要把省份原样填进 destination。
+"全国/中国全部/把中国体验一遍"→destination 填 "全国"（程序走分段总览），days 可为 null。
+"过年/春节/大年初一"→start_date 填下一个春节日期（2026-02-17、2027-02-06、2028-01-26、2029-02-13、2030-02-03 中选 >= 今天的最近一天）；"国庆/十一"→当年或次年 10-01；"五一"→05-01；"元旦"→01-01。
+用户说"时间不定/预算不定"→days/budget 留 null（程序按默认假设，不要自己编）。
 "冷门/小众/人少"→popularity_pref=cold；"热门/网红"→hot；"自驾/开车"→transport_mode=driving；"公交/地铁/公共交通"→transit；"步行/走路"→walking。用户原话：{text}"""
 
 
@@ -73,9 +91,32 @@ def _rule_parse(text):
         cands.append((1 if (must_pos >= 0 and i > must_pos) else 0, i, -len(name), name))
     if cands:
         d["destination"] = min(cands)[3]
-    m = re.search(r"(\d+|[一二两三四五六七八九十])\s*天", text)
+    m = re.search(r"(\d+)\s*[-~—到至]\s*(\d+)\s*天", text)       # 天数范围：7-14天 → 取上限并记原范围
     if m:
+        lo, hi = int(m.group(1)), int(m.group(2))
+        d["days"], d["days_range"] = max(lo, hi), f"{min(lo, hi)}-{max(lo, hi)}"
+    if not d.get("days") and ("一个月" in text or "1个月" in text):
+        d["days"] = 30
+    if not d.get("days") and "半个月" in text:
+        d["days"] = 15
+    if not d.get("days") and "两周" in text:
+        d["days"] = 14
+    if not d.get("days") and "一周" in text:
+        d["days"] = 7
+    m = re.search(r"(\d+|[一二两三四五六七八九十])\s*天", text)
+    if m and not d.get("days"):
         d["days"] = _CN.get(m.group(1)) or int(m.group(1))
+    # 只说了省份（“从四川出发/去云南”）：按省会当锚点、按多城排
+    for prov, cap in PROVINCE_CAPITAL.items():
+        if not d.get("destination") and (f"从{prov}" in text or f"{prov}出发" in text or f"去{prov}" in text
+                                         or f"{prov}省" in text or prov in text):
+            d["destination"] = cap
+            d["scope"] = "multi_city"
+            d["_province"] = prov
+            break
+    # 全国类：不填城市，交分段总览
+    if any(w in text for w in NATIONWIDE):
+        d["destination"] = "全国"
     m = re.search(r"(\d+|[一二两三四五六七八九十])\s*人", text)
     if m:
         d["people"] = _CN.get(m.group(1)) or int(m.group(1))
@@ -171,6 +212,13 @@ def _rule_parse(text):
                     break
             if sd:
                 d["start_date"] = sd.isoformat()
+    if not d.get("start_date") and any(w in text for w in ("过年", "春节", "大年初一", "年三十", "除夕")):
+        today = date.today().isoformat()
+        for yy in (str(date.today().year), str(date.today().year + 1), str(date.today().year + 2)):
+            sd = SPRING_FESTIVAL.get(yy)
+            if sd and sd >= today:
+                d["start_date"] = sd
+                break
     return d
 
 
@@ -179,7 +227,8 @@ def _llm_parse(text):
     if not (config.DEEPSEEK_KEY and text):
         return {}
     try:
-        raw = deepseek(BRIEF_PROMPT.replace("{text}", text), max_tokens=1200, json_mode=True)
+        prompt = BRIEF_PROMPT.replace("{today}", date.today().isoformat()).replace("{text}", text)
+        raw = deepseek(prompt, max_tokens=1200, json_mode=True)
         s = raw.strip()
         if s.startswith("```"):
             s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
@@ -209,7 +258,10 @@ def parse_brief(raw):
     b["parse_source"] = "llm+rule" if llm else "rule"
     dest = str(b.get("destination") or "").strip().removesuffix("市")
     b["destination"] = REGION_ALIASES.get(dest, dest)
-    b["trip_type"] = "region" if b["destination"] in ROUTES else "city"
+    if b["destination"] in NATIONWIDE or str(b.get("destination") or "") in NATIONWIDE:
+        b["trip_type"] = "overview"                     # 全国/中国全境 → 分段总览
+    else:
+        b["trip_type"] = "region" if b["destination"] in ROUTES else "city"
     for k in ("interests", "avoid", "must_see", "diet"):
         b[k] = _str_list(b.get(k))
     b["blocked"] = [{"day": max(1, _int(x.get("day"), 1)), "start": _hhmm(x.get("start"), "00:00"),
@@ -221,6 +273,12 @@ def parse_brief(raw):
     b["max_drive_min"] = _int(b.get("max_drive_min"))
     b["pace"] = b.get("pace") if b.get("pace") in ("slow", "normal", "fast") else "normal"
     b["assumptions"] = []
+    if b.get("_province"):
+        b["assumptions"].append(f"你只说了省份「{b['_province']}」，按省会{b['destination']}作出发地，按多城路线排")
+    if b.get("days_range"):
+        b["assumptions"].append(f"你给的是 {b['days_range']} 天，按上限 {b['days']} 天排（想短一些告我数字就改）")
+    if b.get("start_date") and any(w in text for w in ("过年", "春节", "大年初一", "年三十", "除夕")):
+        b["assumptions"].append(f"按下一个春节 {b['start_date']} 作为出发日推算闭馆日与季节")
     b["days"], b["people"], b["budget"] = _int(b.get("days")), _int(b.get("people")), _int(b.get("budget"))
     if b.get("scope") == "multi_city" or b.get("trip_type") == "multi_city":
         # 多城场景常见"在成都玩2天…总共5天"：取句中最大的天数当总天数
@@ -243,9 +301,20 @@ def parse_brief(raw):
         raise ValueError(f"「{b['destination']}」是多节点线路游，{b['days']}天不够，建议至少{rec[0]}天")
     if not b["destination"]:
         raise ClarificationNeeded(b, ["想去哪个城市？"])
+    if b["trip_type"] == "overview":                    # 全国分段总览：天数/预算可不定
+        b["days"] = _int(b.get("days"))
+        b["people"] = max(1, min(20, _int(b.get("people")) or 2))
+        b["budget"] = _int(b.get("budget"))
+        if b["days"] and b["days"] > 60:
+            b["days"] = 60
+        b["assumptions"].append("全国范围：先给分段线路总览，确定某一段后可再排每日行程")
+        return b
     if not b["days"]:
         raise ClarificationNeeded(b, ["计划玩几天？"])
-    b["days"] = min(15, int(b["days"]))
+    b["days"] = int(b["days"])
+    if b["days"] > 60:                                  # 不再静默夹到 15 天；只兜超离谱输入并写明
+        b["assumptions"].append(f"你给的是 {b['days']} 天，程序最长按 60 天排（更长按月分段）")
+        b["days"] = 60
     b["people"] = max(1, min(20, b["people"] or 2))
     # 人均预算口径：LLM/规则只报"每人 X 元"，这里统一换成总预算（业务上预算=总花费）
     per = _int(b.get("budget_per_person"))
